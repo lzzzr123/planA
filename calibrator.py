@@ -13,7 +13,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
-import sqlite3
+try:
+    import sqlite3
+except ImportError:
+    from pysqlite3 import dbapi2 as sqlite3  # type: ignore
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -81,16 +84,17 @@ class QuantCalibrator:
                     last_calibration_date TEXT NOT NULL DEFAULT '',
                     last_patrol_time TEXT NOT NULL DEFAULT '',
                     last_etf_rebalance_date TEXT NOT NULL DEFAULT '',
-                    last_stock_rebalance_date TEXT NOT NULL DEFAULT ''
+                    last_stock_rebalance_date TEXT NOT NULL DEFAULT '',
+                    last_hourly_slot TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
-            # 兼容存量数据库平滑升级：补齐按账户记录上次调仓日期的字段
+            # 兼容存量数据库平滑升级：补齐按账户记录上次调仓日期与每小时巡检槽位字段
             existing_cols = {
                 str(r["name"])
                 for r in conn.execute("PRAGMA table_info(autopilot_settings)").fetchall()
             }
-            for new_col in ("last_etf_rebalance_date", "last_stock_rebalance_date"):
+            for new_col in ("last_etf_rebalance_date", "last_stock_rebalance_date", "last_hourly_slot"):
                 if new_col not in existing_cols:
                     conn.execute(
                         f"ALTER TABLE autopilot_settings ADD COLUMN {new_col} TEXT NOT NULL DEFAULT ''"
@@ -144,6 +148,7 @@ class QuantCalibrator:
             "last_patrol_time": r["last_patrol_time"],
             "last_etf_rebalance_date": r["last_etf_rebalance_date"],
             "last_stock_rebalance_date": r["last_stock_rebalance_date"],
+            "last_hourly_slot": r["last_hourly_slot"],
         }
 
     def update_autopilot_settings(self, **kwargs) -> Dict[str, object]:
@@ -158,6 +163,7 @@ class QuantCalibrator:
             "last_patrol_time",
             "last_etf_rebalance_date",
             "last_stock_rebalance_date",
+            "last_hourly_slot",
         }
         updates = {k: (int(v) if isinstance(v, bool) else v) for k, v in kwargs.items() if k in allowed}
         if updates:

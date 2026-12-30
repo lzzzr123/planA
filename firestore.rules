@@ -1,0 +1,107 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// 1. Collection users (ID: {userId} == Firebase Auth UID):
+//    - uid: string (required, immutable, == userId, size <= 128)
+//    - displayName: string (optional, size <= 100)
+//    - defaultAccount: string (required, in ['acct_etf_30k', 'acct_stock_150k'])
+//    - autoRefresh: bool (required)
+//    - updatedAt: string (required, ISO timestamp, size <= 40)
+// 2. Server-authoritative collections (written exclusively by Cloud Run backend via Firebase Admin SDK):
+//    - plana_state/{docId}
+//    - plana_accounts/{accountId}
+//    - plana_positions/{positionId}
+//    - plana_orders/{orderId}
+//
+// Access Matrix:
+// - users/{userId}:
+//     get: owner (request.auth.uid == userId)
+//     list: denied (prevent user enumeration)
+//     create: owner with uid == userId and valid schema
+//     update: owner with immutable uid and valid schema
+//     delete: owner
+// - plana_state / plana_accounts / plana_positions / plana_orders:
+//     get, list: single bootstrapped verified admin only (liangzhen741@gmail.com)
+//     create, update, delete: denied to all clients (Admin SDK backend only)
+// - All other paths: default deny
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isAuthenticated()
+        && request.auth.token.email == 'liangzhen741@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidUserPreference(data) {
+      return hasRequiredFields(['uid', 'defaultAccount', 'autoRefresh', 'updatedAt'])
+        && hasOnlyAllowedFields(['uid', 'displayName', 'defaultAccount', 'autoRefresh', 'updatedAt'])
+        && data.uid is string
+        && data.uid.size() > 0
+        && data.uid.size() <= 128
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 100))
+        && data.defaultAccount is string
+        && data.defaultAccount in ['acct_etf_30k', 'acct_stock_150k']
+        && data.autoRefresh is bool
+        && data.updatedAt is string
+        && data.updatedAt.size() > 0
+        && data.updatedAt.size() <= 40;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && request.resource.data.uid == userId
+        && isValidUserPreference(request.resource.data);
+      allow update: if isOwner(userId)
+        && isValidUserPreference(request.resource.data)
+        && areImmutableFieldsUnchanged(['uid']);
+      allow delete: if isOwner(userId);
+    }
+
+    match /plana_state/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /plana_accounts/{accountId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /plana_positions/{positionId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /plana_orders/{orderId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

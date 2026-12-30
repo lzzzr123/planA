@@ -405,7 +405,8 @@
         <input type="checkbox" id="autoRefreshChk" checked style="accent-color:#38bdf8;" />
         5秒实时刷新
       </label>
-      <span id="cloudAuthPill" class="pill hidden" style="cursor:pointer;border-color:rgba(245,158,11,0.5);color:#fbbf24;" onclick="configureApiToken()" title="点击配置云端 API 操作密钥">🔐 云端密钥</span>
+      <span id="fbAuthStatus" class="pill hidden" style="cursor:pointer;border-color:rgba(56,189,248,0.5);color:#38bdf8;" onclick="handleGoogleAuthClick()" title="点击使用 Google 账号登录或退出">🔑 Google 登录</span>
+      <a id="openStandaloneLink" class="pill hidden" href="#" target="_blank" rel="noopener noreferrer" style="text-decoration:none;border-color:rgba(245,158,11,0.6);color:#fbbf24;">Open in Browser to Sign In</a>
       <button class="btn" onclick="fetchDashboard(true)">🔄 刷新行情</button>
       <button class="btn btn-primary" onclick="triggerRebalance('ALL')">⚡ 双账户一键 AI 调仓</button>
     </div>
@@ -678,29 +679,224 @@
       return "";
     }
 
-    function getApiToken() {
-      return localStorage.getItem("plana_api_token") || "";
+    // Firebase Web SDK (Google Sign-In + Firestore Enterprise 用户偏好同步)
+    const fbState = {
+      initialized: false,
+      app: null,
+      auth: null,
+      db: null,
+      user: null,
+      modules: null,
+    };
+
+    const OperationType = {
+      CREATE: "create",
+      UPDATE: "update",
+      DELETE: "delete",
+      LIST: "list",
+      GET: "get",
+      WRITE: "write",
+    };
+
+    function handleFirestoreError(error, operationType, path) {
+      const u = fbState.auth?.currentUser;
+      const errInfo = {
+        error: error instanceof Error ? error.message : String(error),
+        operationType,
+        path,
+        authInfo: {
+          userId: u?.uid || null,
+          email: u?.email || null,
+          emailVerified: u?.emailVerified ?? null,
+          isAnonymous: u?.isAnonymous ?? null,
+          tenantId: u?.tenantId || null,
+          providerInfo: (u?.providerData || []).map((p) => ({
+            providerId: p.providerId,
+            email: p.email,
+          })),
+        },
+      };
+      console.error("Firestore Error: ", JSON.stringify(errInfo));
+      throw new Error(JSON.stringify(errInfo));
     }
 
-    function configureApiToken() {
-      const cur = getApiToken();
-      const next = prompt("请输入云端部署时设置的 PLAN_A_API_TOKEN（留空清除）：", cur);
-      if (next === null) return;
-      if (next.trim()) {
-        localStorage.setItem("plana_api_token", next.trim());
-        showToast("🔐 已保存云端操作密钥到本机浏览器");
-      } else {
-        localStorage.removeItem("plana_api_token");
-        showToast("已清除本地保存的云端操作密钥");
+    function showStandaloneSignInFallback() {
+      const link = document.getElementById("openStandaloneLink");
+      if (!link) return;
+      const standaloneUrl = new URL(window.location.href);
+      if (standaloneUrl.hostname === "127.0.0.1") {
+        standaloneUrl.hostname = "localhost";
       }
-      renderAll();
+      link.href = standaloneUrl.toString();
+      link.classList.remove("hidden");
+    }
+
+    async function initFirebaseSdk() {
+      if (fbState.initialized) return;
+      try {
+        const res = await fetch("/api/firebase-config");
+        const json = await res.json();
+        const cfg = json.config;
+        if (!cfg || !cfg.apiKey || !cfg.projectId) return;
+
+        const [appMod, authMod, fsMod] = await Promise.all([
+          import("https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js"),
+          import("https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js"),
+          import("https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js"),
+        ]);
+        fbState.modules = { appMod, authMod, fsMod };
+        fbState.app = appMod.initializeApp(cfg);
+        fbState.auth = authMod.getAuth(fbState.app);
+        fbState.db = cfg.firestoreDatabaseId
+          ? fsMod.getFirestore(fbState.app, cfg.firestoreDatabaseId)
+          : fsMod.getFirestore(fbState.app);
+        fbState.initialized = true;
+
+        if (window.self !== window.top) {
+          showStandaloneSignInFallback();
+        }
+
+        authMod.onAuthStateChanged(fbState.auth, async (user) => {
+          fbState.user = user || null;
+          renderAuthPill();
+          if (user && fbState.db) {
+            const prefPath = `users/${user.uid}`;
+            try {
+              const snap = await fsMod.getDoc(fsMod.doc(fbState.db, "users", user.uid));
+              if (snap.exists()) {
+                const pref = snap.data();
+                if (pref.defaultAccount === "acct_etf_30k" || pref.defaultAccount === "acct_stock_150k") {
+                  state.activeAccount = pref.defaultAccount;
+                }
+                const chk = document.getElementById("autoRefreshChk");
+                if (chk && typeof pref.autoRefresh === "boolean") {
+                  chk.checked = pref.autoRefresh;
+                }
+                renderAll();
+              } else {
+                await saveUserPreference();
+              }
+            } catch (err) {
+              try {
+                handleFirestoreError(err, OperationType.GET, prefPath);
+              } catch (_) {
+                // 已记录结构化 FirestoreErrorInfo
+              }
+            }
+          }
+        });
+      } catch (err) {
+        console.warn("Firebase SDK init skipped:", err);
+      }
+    }
+
+    async function saveUserPreference() {
+      if (!fbState.user || !fbState.db || !fbState.modules) return;
+      const { fsMod } = fbState.modules;
+      const uid = fbState.user.uid;
+      const prefPath = `users/${uid}`;
+      const payload = {
+        uid,
+        displayName: String(fbState.user.displayName || "").slice(0, 100),
+        defaultAccount: state.activeAccount === "acct_stock_150k" ? "acct_stock_150k" : "acct_etf_30k",
+        autoRefresh: Boolean(document.getElementById("autoRefreshChk")?.checked ?? true),
+        updatedAt: new Date().toISOString().slice(0, 40),
+      };
+      try {
+        await fsMod.setDoc(fsMod.doc(fbState.db, "users", uid), payload, { merge: true });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, prefPath);
+      }
+    }
+
+    async function ensureGoogleSignIn() {
+      if (!fbState.initialized) await initFirebaseSdk();
+      if (!fbState.auth || !fbState.modules) return null;
+      if (fbState.auth.currentUser) return fbState.auth.currentUser;
+
+      const standaloneUrl = new URL(window.location.href);
+      if (standaloneUrl.hostname === "127.0.0.1") {
+        standaloneUrl.hostname = "localhost";
+        window.location.replace(standaloneUrl.toString());
+        return null;
+      }
+
+      const { authMod } = fbState.modules;
+      try {
+        const cred = await authMod.signInWithPopup(fbState.auth, new authMod.GoogleAuthProvider());
+        fbState.user = cred.user;
+        renderAuthPill();
+        showToast(`✅ 已通过 Google 登录：${cred.user.email}`);
+        return cred.user;
+      } catch (err) {
+        const code = err?.code || "";
+        if (
+          code === "auth/popup-blocked" ||
+          code === "auth/popup-closed-by-user" ||
+          code === "auth/cancelled-popup-request" ||
+          code === "auth/unauthorized-domain"
+        ) {
+          showStandaloneSignInFallback();
+        }
+        throw new Error(`Google 登录失败 (${code || err.message})，请在新标签页打开后重试`);
+      }
+    }
+
+    async function handleGoogleAuthClick() {
+      if (!fbState.initialized) await initFirebaseSdk();
+      if (!fbState.auth || !fbState.modules) {
+        showToast("当前为本地免登录模式，无需登录即可操作");
+        return;
+      }
+      if (fbState.user) {
+        if (confirm(`当前已登录 ${fbState.user.email}，要退出 Google 登录吗？`)) {
+          await fbState.modules.authMod.signOut(fbState.auth);
+          fbState.user = null;
+          renderAuthPill();
+          showToast("已退出 Google 登录");
+        }
+        return;
+      }
+      try {
+        await ensureGoogleSignIn();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    function renderAuthPill() {
+      const pill = document.getElementById("fbAuthStatus");
+      if (!pill) return;
+      const authReq = Boolean(state.data?.cloud?.firebase_auth_required);
+      if (!authReq && !fbState.initialized) {
+        pill.classList.add("hidden");
+        return;
+      }
+      pill.classList.remove("hidden");
+      if (fbState.user) {
+        pill.textContent = `👤 ${fbState.user.email}`;
+        pill.style.borderColor = "rgba(16,185,129,0.55)";
+        pill.style.color = "#34d399";
+      } else {
+        pill.textContent = authReq ? "🔑 Google 登录以操盘" : "🔑 Google 登录";
+        pill.style.borderColor = "rgba(56,189,248,0.55)";
+        pill.style.color = "#38bdf8";
+      }
     }
 
     async function apiPost(url, body = null) {
       const headers = {};
       if (body !== null) headers["Content-Type"] = "application/json";
-      const token = getApiToken();
-      if (token) headers["X-API-Token"] = token;
+      const authReq = Boolean(state.data?.cloud?.firebase_auth_required);
+      if (authReq) {
+        const user = await ensureGoogleSignIn();
+        if (!user) throw new Error("请先完成 Google 登录");
+        const idToken = await user.getIdToken();
+        headers["Authorization"] = `Bearer ${idToken}`;
+      } else if (fbState.user) {
+        const idToken = await fbState.user.getIdToken();
+        headers["Authorization"] = `Bearer ${idToken}`;
+      }
       const res = await fetch(url, {
         method: "POST",
         headers,
@@ -708,8 +904,7 @@
       });
       const json = await res.json();
       if (res.status === 401) {
-        configureApiToken();
-        throw new Error(json.error || "需要有效的云端操作密钥");
+        throw new Error(json.error || "请先使用拥有者 Google 账号登录");
       }
       return json;
     }
@@ -744,16 +939,7 @@
       document.getElementById("clockPill").textContent = d.server_time || "";
       document.getElementById("orderAcctSelect").value = state.activeAccount;
 
-      const authPill = document.getElementById("cloudAuthPill");
-      if (authPill) {
-        if (d.cloud?.auth_required) {
-          authPill.classList.remove("hidden");
-          authPill.textContent = getApiToken() ? "🔐 密钥已配置" : "🔐 需填云端密钥";
-        } else {
-          authPill.classList.add("hidden");
-        }
-      }
-
+      renderAuthPill();
       renderAccountCards();
       renderRegime();
       renderPositions();
@@ -772,7 +958,7 @@
       const notif = cloud.notifier || {};
       const pill = document.getElementById("autopilotPill");
       if (pill) {
-        pill.textContent = `🤖 AI操盘手: ${st.enabled ? '自动盯盘中' : '已暂停'} (${mdl.version || 'v2.0.0'})`;
+        pill.textContent = `🤖 AI操盘手: ${st.enabled ? '每小时自动盯盘' : '已暂停'} (${mdl.version || 'v2.0.0'})`;
         pill.style.color = st.enabled ? "#34d399" : "#94a3b8";
       }
 
@@ -784,17 +970,17 @@
         </label>
         <label style="cursor:pointer;display:flex;align-items:center;gap:6px;">
           <input type="checkbox" ${st.intraday_stop_patrol ? 'checked' : ''} onchange="toggleAutopilot({intraday_stop_patrol: this.checked})" style="accent-color:#38bdf8;" />
-          盘中每 60 秒移动止损/斩仓巡检
+          盘中移动止损/破位斩仓巡检
         </label>
         <label style="cursor:pointer;display:flex;align-items:center;gap:6px;">
           <input type="checkbox" ${st.auto_rebalance ? 'checked' : ''} onchange="toggleAutopilot({auto_rebalance: this.checked})" style="accent-color:#38bdf8;" />
-          09:38 & 14:42 按轮动周期自动调仓
+          开盘每小时扫描 + 满周期/破位自动买卖
         </label>
         <label style="cursor:pointer;display:flex;align-items:center;gap:6px;">
           <input type="checkbox" ${st.auto_calibrate ? 'checked' : ''} onchange="toggleAutopilot({auto_calibrate: this.checked})" style="accent-color:#38bdf8;" />
           15:05 收盘自动 Walk-Forward 校准
         </label>
-        <span class="muted mono" style="margin-left:auto;font-size:12px;">最近巡检: ${st.last_patrol_time || '待触发'} | 告警通道: ${notif.configured ? notif.channel.toUpperCase() : '未配置'}</span>
+        <span class="muted mono" style="margin-left:auto;font-size:12px;">最近巡检: ${st.last_patrol_time || '待触发'} | 云端存储: ${cloud.firestore_active ? 'Firestore (' + cloud.firestore_database + ')' : 'SQLite'} | 告警: ${notif.configured ? notif.channel.toUpperCase() : '未配置'}</span>
       `;
 
       const ep = mdl.etf_core_satellite || {};
@@ -1351,8 +1537,14 @@
       }
     }
 
-    // 初始化启动与 5 秒实时轮询
+    // 初始化启动：加载 Firebase SDK、拉取首屏行情与 5 秒实时轮询
+    initFirebaseSdk();
     fetchDashboard(false).then(() => lookupManualQuote());
+    document.getElementById("autoRefreshChk")?.addEventListener("change", () => {
+      if (fbState.user) {
+        saveUserPreference().catch(() => {});
+      }
+    });
     state.timer = setInterval(() => {
       if (document.getElementById("autoRefreshChk").checked) {
         fetchDashboard(false);

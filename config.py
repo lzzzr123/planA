@@ -3,20 +3,50 @@
 PlanA 双轨 AI 量化模拟系统 - 全局配置
 包含：双模拟账户费率规则、ETF 标的池（区分 T+0 / T+1）、沪深主板个股池、策略与风控参数。
 """
+import json
 import os
+import shutil
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-DATA_DIR.mkdir(parents=True, exist_ok=True)
+SEED_DATA_DIR = BASE_DIR / "data"
+
+# 在 Cloud Run 无状态/只读源码挂载环境下，自动将种子历史日线数据库复制到可写的 /tmp/plana_data
+if os.environ.get("K_SERVICE"):
+    DATA_DIR = Path(os.environ.get("PLAN_A_DATA_DIR", "/tmp/plana_data"))
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if SEED_DATA_DIR.exists():
+        for fname in ("plana_quant.db", "model_params.json", "backtest_cache.json"):
+            src = SEED_DATA_DIR / fname
+            dst = DATA_DIR / fname
+            if src.exists() and not dst.exists():
+                shutil.copy2(src, dst)
+else:
+    DATA_DIR = SEED_DATA_DIR
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+
 DB_PATH = DATA_DIR / "plana_quant.db"
 
-SERVER_HOST = os.environ.get("PLAN_A_HOST", "127.0.0.1")
-SERVER_PORT = int(os.environ.get("PORT", "8868"))
+SERVER_HOST = os.environ.get("PLAN_A_HOST", "0.0.0.0" if os.environ.get("K_SERVICE") else "127.0.0.1")
+SERVER_PORT = int(os.environ.get("PORT", "8080" if os.environ.get("K_SERVICE") else "8868"))
 
-# 云端安全鉴权与定时触发密钥（留空时保持本地免密模式；上公网强烈建议设置）
-API_TOKEN = os.environ.get("PLAN_A_API_TOKEN", "").strip()
-CRON_SECRET = os.environ.get("PLAN_A_CRON_SECRET", "").strip() or API_TOKEN
+# Firebase / Firestore 配置（从工作区 firebase-applet-config.json 自动加载）
+FIREBASE_CONFIG_PATH = BASE_DIR / "firebase-applet-config.json"
+FIREBASE_WEB_CONFIG = {}
+if FIREBASE_CONFIG_PATH.exists():
+    try:
+        FIREBASE_WEB_CONFIG = json.loads(FIREBASE_CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        FIREBASE_WEB_CONFIG = {}
+
+FIREBASE_PROJECT_ID = os.environ.get(
+    "FIREBASE_PROJECT_ID", str(FIREBASE_WEB_CONFIG.get("projectId") or "")
+).strip()
+FIRESTORE_DATABASE_ID = os.environ.get(
+    "FIRESTORE_DATABASE_ID", str(FIREBASE_WEB_CONFIG.get("firestoreDatabaseId") or "")
+).strip()
+# 允许执行写操作（下单/调仓/重置/校准）的 Google 账号邮箱（非密配置；留空则允许任意已验证 Firebase 登录用户）
+OWNER_EMAIL = os.environ.get("PLAN_A_OWNER_EMAIL", "").strip().lower()
 
 # 实时告警推送配置（支持飞书/钉钉/企业微信/Telegram/通用Webhook）
 WEBHOOK_URL = os.environ.get("PLAN_A_WEBHOOK_URL", "").strip()

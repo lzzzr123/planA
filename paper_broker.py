@@ -10,7 +10,10 @@ PlanA 真实 A 股模拟撮合与账本引擎 (PaperBroker)
 from __future__ import annotations
 
 from contextlib import contextmanager
-import sqlite3
+try:
+    import sqlite3
+except ImportError:
+    from pysqlite3 import dbapi2 as sqlite3  # type: ignore
 from typing import Dict, List, Optional
 
 from config import ACCOUNT_CONFIGS, DB_PATH, SYMBOL_META

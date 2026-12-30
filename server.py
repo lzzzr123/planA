@@ -1,34 +1,41 @@
 # -*- coding: utf-8 -*-
 """
-PlanA 云端/本地双轨 AI 量化可视化看板与全自动操盘手守护服务 (基于 Tornado)
+PlanA v2.0 云端/本地双轨 AI 量化可视化看板与全自动操盘手守护服务 (基于 Tornado + Firestore + Firebase Auth)
 核心特性：
-- 后台线程池非阻塞执行 60 秒 AI 自动操盘心跳（绝不阻塞 Web 看盘接口）
-- 交易时段每 60 秒自动巡检持仓：创新高自动上移移动止损线，跌破止损线立即纪律斩仓并推送告警
-- 09:38 早盘与 14:42 尾盘按与回测严格一致的调仓周期 (rebalance_days) + 风控应急条件执行调仓
-- 15:05 收盘后自动同步日线并运行严格 Walk-Forward + IC 引导模型自矫正
-- 原生支持云端 API 令牌鉴权 (PLAN_A_API_TOKEN)、/api/health 健康检查、/api/cron/tick 定时调度与飞书/钉钉/企微/Telegram 实时推送
+- Cloud Run 环境下原生接入 Firestore Enterprise 持久化与 Firebase Auth (Google Sign-In) Admin SDK 鉴权
+- 后台线程池非阻塞执行开盘期间「每小时巡检 + 每分钟止损巡检」与收盘 Walk-Forward 模型自矫正
+- 每次开盘每小时巡检：刷新五档盘口与净值、上移移动止损、触发止损立即模拟斩仓；若到达轮动周期或破位应急条件，AI 自动执行模拟买卖调仓
+- 15:05 收盘后自动同步日线、执行滚动因子 IC 诊断与 Walk-Forward 防过拟合参数校准，并写穿持久化到 Firestore
+- 原生支持 /api/health 健康检查、/api/cron/tick 云端外部定时唤醒（如 GitHub Actions 每小时巡检）与飞书/钉钉/企微/Telegram 实时推送
 """
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-import hmac
 import json
+import sys
 import threading
+import time
 import traceback
 from pathlib import Path
 from typing import Dict, List
+
+try:
+    import sqlite3 as _std_sqlite3  # noqa: F401
+except ImportError:
+    from pysqlite3 import dbapi2 as _pysqlite3  # type: ignore
+    sys.modules["sqlite3"] = _pysqlite3
 
 import tornado.ioloop
 import tornado.web
 
 from calibrator import QuantCalibrator
+from cloud_store import CloudFirebaseStore
 from config import (
     ACCOUNT_CONFIGS,
-    API_TOKEN,
     BENCHMARK_SYMBOL,
-    CRON_SECRET,
     DATA_DIR,
     ETF_UNIVERSE,
+    FIREBASE_WEB_CONFIG,
     SERVER_HOST,
     SERVER_PORT,
     STOCK_UNIVERSE,
@@ -66,8 +73,10 @@ class QuantAppContext:
         self.broker = PaperBroker()
         self.calibrator = QuantCalibrator()
         self.notifier = CloudNotifier()
+        self.cloud_store = CloudFirebaseStore()
         self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="plana-bg")
         self._autopilot_lock = threading.Lock()
+        self._last_cron_ts: float = 0.0
         self.universe_symbols: List[str] = list(
             dict.fromkeys(
                 [BENCHMARK_SYMBOL]
@@ -91,7 +100,16 @@ class QuantAppContext:
             except Exception:
                 self.backtest_cache = {}
 
+    def sync_cloud_state(self) -> None:
+        """将当前账本、持仓、操盘日志与模型参数写穿持久化到 Firestore。"""
+        self.cloud_store.sync_all_to_firestore(self.broker, self.calibrator)
+
     def ensure_initialized(self) -> None:
+        # 1. 云端启动优先从 Firestore 恢复持久化状态，避免无状态容器重启丢失账本
+        if self.cloud_store.firestore_enabled:
+            self.cloud_store.hydrate_from_firestore(self.broker, self.calibrator)
+            self.reload_local_caches()
+
         bench_bars = self.klines_cache.get(BENCHMARK_SYMBOL, [])
         if len(bench_bars) < 200:
             print("[PlanA] 首次启动正在同步 2019-至今 前复权日线数据...", flush=True)
@@ -112,6 +130,7 @@ class QuantAppContext:
             return
 
         today_str = now_cn.strftime("%Y-%m-%d")
+        mutated = False
         for acct_id in ACCOUNT_CONFIGS:
             val = self.broker.get_account_valuation(acct_id, quotes, record_snapshot=False)
             if val["order_count"] == 0 and quotes:
@@ -125,6 +144,9 @@ class QuantAppContext:
                     f"首次启动自动建仓成交 {len(res['executed_orders'])} 笔 ({res['model_version']})",
                     acct_id,
                 )
+                mutated = True
+        if mutated:
+            self.sync_cloud_state()
 
     def compute_and_save_backtests(self) -> Dict[str, object]:
         bt_res = {}
@@ -194,9 +216,10 @@ class QuantAppContext:
                 acct_id, self.broker, self.klines_cache, quotes, last_rebalance_date=last_rebal
             )
             if not is_due and not force_cadence:
+                val = self.broker.get_account_valuation(acct_id, quotes, record_snapshot=True)
                 self.calibrator.log_event(
-                    "REBALANCE_SKIPPED",
-                    f"{source_label}跳过：{due_reason}",
+                    "HOURLY_PATROL",
+                    f"{source_label}：总资产 ¥{val['total_equity']:,.2f} (今日 ¥{val['today_pnl']:+,.2f})，{due_reason}",
                     acct_id,
                 )
                 summary[acct_id] = {"skipped": True, "reason": due_reason}
@@ -244,7 +267,11 @@ class QuantAppContext:
         self.executor.submit(self.run_autopilot_cycle)
 
     def run_autopilot_cycle(self, force_action: str = "") -> Dict[str, object]:
-        """线程安全的 AI 操盘守护执行体，可供内置定时器或 /api/cron/tick 外部调度调用。"""
+        """
+        线程安全的 AI 操盘守护执行体（供内置定时器与 /api/cron/tick 每小时外部定时调度共享）：
+        - 开盘时段 (09:30-11:30, 13:00-15:00)：每小时执行一次完整实时估值 + 移动止损/破位斩仓 + 轮动周期/应急调仓检查
+        - 收盘后 (15:05-15:59)：自动同步日线、执行 Walk-Forward + IC 引导模型自矫正并写穿持久化到 Firestore
+        """
         if not self._autopilot_lock.acquire(blocking=False):
             return {"ok": True, "skipped": True, "reason": "上一轮巡检仍在执行中"}
         try:
@@ -259,9 +286,11 @@ class QuantAppContext:
 
             today_str = now_cn.strftime("%Y-%m-%d")
             time_str = now_cn.strftime("%Y-%m-%d %H:%M:%S")
+            hour_slot = now_cn.strftime("%Y-%m-%d %H")
             hm = now_cn.hour * 100 + now_cn.minute
             in_trading = (930 <= hm <= 1130) or (1300 <= hm <= 1500)
             result: Dict[str, object] = {"ok": True, "time": time_str, "actions": []}
+            state_changed = False
 
             if in_trading or force_action in ("patrol", "rebalance"):
                 quotes = self.refresh_quotes()
@@ -269,8 +298,9 @@ class QuantAppContext:
                 if not live_day_ok and not force_action:
                     return {"ok": True, "skipped": True, "reason": live_reason}
                 self.calibrator.update_autopilot_settings(last_patrol_time=time_str)
+                state_changed = True
 
-                # 1. 每分钟盘中移动止损与破位斩仓巡检
+                # 1. 盘中移动止损上移与破位斩仓巡检（跌破止损线立即自动卖出）
                 if (settings["intraday_stop_patrol"] or force_action == "patrol") and quotes:
                     actions = patrol_intraday_stops_and_trailing(self.broker, quotes)
                     stop_alerts: List[str] = []
@@ -288,46 +318,34 @@ class QuantAppContext:
                         )
                     result["actions"].append({"patrol_count": len(actions)})
 
-                # 2. 早盘确认窗口 (09:38-09:48) 自动调仓（遵循 rebalance_days 周期 + 应急破位）
-                if force_action == "rebalance" or (
+                # 2. 开盘期间每小时一次信号扫描与周期/应急调仓评估
+                # (09:35+, 10:xx, 11:xx, 13:xx, 14:xx 每个小时槽位执行一次；若未满调仓周期且无破位，只记录净值不瞎换手)
+                hourly_ready = (
                     settings["auto_rebalance"]
-                    and 938 <= hm <= 948
-                    and settings["last_morning_run"] != today_str
-                ):
+                    and ((hm >= 935 and hm <= 1130) or (1300 <= hm <= 1500))
+                    and settings.get("last_hourly_slot") != hour_slot
+                )
+                if force_action == "rebalance" or hourly_ready:
                     if not force_action:
-                        self.calibrator.update_autopilot_settings(last_morning_run=today_str)
+                        self.calibrator.update_autopilot_settings(last_hourly_slot=hour_slot)
+                        if 935 <= hm <= 1000:
+                            self.calibrator.update_autopilot_settings(last_morning_run=today_str)
+                        elif 1435 <= hm <= 1500:
+                            self.calibrator.update_autopilot_settings(last_afternoon_run=today_str)
                     rebal_info = self._run_scheduled_rebalance_window(
                         quotes,
                         settings,
                         today_str,
-                        "MORNING_REBALANCE",
-                        "AI早盘自动操盘",
+                        "HOURLY_REBALANCE",
+                        f"AI每小时云端巡检({now_cn.strftime('%H:%M')})",
                         force_cadence=(force_action == "rebalance"),
                     )
-                    result["actions"].append({"morning_rebalance": rebal_info})
+                    result["actions"].append({"hourly_rebalance": rebal_info})
 
-                # 3. 尾盘黄金决断窗口 (14:42-14:52) 自动调仓
-                if (
-                    not force_action
-                    and settings["auto_rebalance"]
-                    and 1442 <= hm <= 1452
-                    and settings["last_afternoon_run"] != today_str
-                ):
-                    self.calibrator.update_autopilot_settings(last_afternoon_run=today_str)
-                    rebal_info = self._run_scheduled_rebalance_window(
-                        quotes,
-                        settings,
-                        today_str,
-                        "AFTERNOON_REBALANCE",
-                        "AI尾盘黄金窗操盘",
-                        force_cadence=False,
-                    )
-                    result["actions"].append({"afternoon_rebalance": rebal_info})
-
-            # 4. 收盘后 (15:05-15:40) 自动同步日线并执行 Walk-Forward 模型参数自矫正
+            # 3. 收盘后 (15:05-15:59) 自动同步日线并执行 Walk-Forward 模型参数自矫正
             if force_action == "calibrate" or (
                 settings["auto_calibrate"]
-                and 1505 <= hm <= 1540
+                and 1505 <= hm <= 1559
                 and settings["last_calibration_date"] != today_str
             ):
                 quotes = self.refresh_quotes()
@@ -342,12 +360,16 @@ class QuantAppContext:
                     self.klines_cache, broker=self.broker, apply_changes=True
                 )
                 self.reload_local_caches()
+                state_changed = True
                 result["actions"].append({"calibration": cal_res["summary"]})
                 self.notifier.send(
                     f"PlanA 盘后模型校准完成 ({cal_res['new_version']})",
                     cal_res["summary"],
                     level="UPGRADE" if cal_res["upgraded"] else "INFO",
                 )
+
+            if state_changed:
+                self.sync_cloud_state()
             return result
         except Exception as exc:
             print(f"[PlanA Autopilot] 巡检异常: {exc}", flush=True)
@@ -374,38 +396,21 @@ class BaseJsonHandler(tornado.web.RequestHandler):
         self.set_status(status)
         self.write(json.dumps(data, ensure_ascii=False))
 
-    def _extract_bearer_or_header(self, header_name: str) -> str:
-        val = (self.request.headers.get(header_name) or "").strip()
-        if val:
-            return val
+    def _extract_bearer_token(self) -> str:
         auth = (self.request.headers.get("Authorization") or "").strip()
         if auth.lower().startswith("bearer "):
             return auth[7:].strip()
         return ""
 
-    def require_api_auth(self) -> bool:
-        """若环境变量设置了 PLAN_A_API_TOKEN，则对所有写操作接口强制校验密钥。"""
-        if not API_TOKEN:
+    def require_firebase_auth(self) -> bool:
+        """在云端环境下通过 Firebase Admin SDK 校验 Google Sign-In ID Token。"""
+        if not self.ctx.cloud_store.auth_enabled:
             return True
-        provided = self._extract_bearer_or_header("X-API-Token")
-        if provided and hmac.compare_digest(provided, API_TOKEN):
+        token = self._extract_bearer_token()
+        ok, _, err_msg = self.ctx.cloud_store.verify_id_token(token)
+        if ok:
             return True
-        self.write_json(
-            {"ok": False, "error": "需要有效的云端访问密钥 (X-API-Token)"}, status=401
-        )
-        return False
-
-    def require_cron_auth(self) -> bool:
-        """校验 /api/cron/tick 定时触发密钥（支持 X-Cron-Secret 或 X-API-Token）。"""
-        if not CRON_SECRET:
-            return True
-        provided = (
-            self._extract_bearer_or_header("X-Cron-Secret")
-            or self._extract_bearer_or_header("X-API-Token")
-        )
-        if provided and hmac.compare_digest(provided, CRON_SECRET):
-            return True
-        self.write_json({"ok": False, "error": "无效的定时任务鉴权密钥"}, status=401)
+        self.write_json({"ok": False, "error": err_msg, "auth_required": True}, status=401)
         return False
 
 
@@ -421,10 +426,18 @@ class HealthHandler(BaseJsonHandler):
                 "server_time": get_cn_now().strftime("%Y-%m-%d %H:%M:%S"),
                 "autopilot_enabled": settings["enabled"],
                 "last_patrol_time": settings["last_patrol_time"],
-                "auth_required": bool(API_TOKEN),
-                "notifier": self.ctx.notifier.status_summary(),
+                "last_hourly_slot": settings.get("last_hourly_slot", ""),
+                "cloud": {
+                    **self.ctx.cloud_store.status_summary(),
+                    "notifier": self.ctx.notifier.status_summary(),
+                },
             }
         )
+
+
+class FirebaseConfigHandler(BaseJsonHandler):
+    def get(self):
+        self.write_json({"ok": True, "config": FIREBASE_WEB_CONFIG})
 
 
 class DashboardApiHandler(BaseJsonHandler):
@@ -463,7 +476,7 @@ class DashboardApiHandler(BaseJsonHandler):
                     "backtests": self.ctx.backtest_cache,
                     "autopilot": autopilot_info,
                     "cloud": {
-                        "auth_required": bool(API_TOKEN),
+                        **self.ctx.cloud_store.status_summary(),
                         "notifier": self.ctx.notifier.status_summary(),
                     },
                 }
@@ -475,7 +488,7 @@ class DashboardApiHandler(BaseJsonHandler):
 
 class AutopilotToggleHandler(BaseJsonHandler):
     def post(self):
-        if not self.require_api_auth():
+        if not self.require_firebase_auth():
             return
         try:
             body = self.get_json_body()
@@ -484,6 +497,7 @@ class AutopilotToggleHandler(BaseJsonHandler):
                 "SETTINGS_CHANGE",
                 f"更新 AI 自动操盘手开关: 总开关={'开启' if updated['enabled'] else '暂停'}",
             )
+            self.ctx.sync_cloud_state()
             self.write_json({"ok": True, "settings": updated})
         except Exception as exc:
             self.write_json({"ok": False, "error": str(exc)}, status=400)
@@ -491,7 +505,7 @@ class AutopilotToggleHandler(BaseJsonHandler):
 
 class CalibrateModelHandler(BaseJsonHandler):
     async def post(self):
-        if not self.require_api_auth():
+        if not self.require_firebase_auth():
             return
         try:
             loop = tornado.ioloop.IOLoop.current()
@@ -502,6 +516,7 @@ class CalibrateModelHandler(BaseJsonHandler):
                 )
                 if res["upgraded"]:
                     self.ctx.reload_local_caches()
+                self.ctx.sync_cloud_state()
                 return res
 
             res = await loop.run_in_executor(self.ctx.executor, _do_calibrate)
@@ -512,18 +527,37 @@ class CalibrateModelHandler(BaseJsonHandler):
 
 
 class CronTickHandler(BaseJsonHandler):
-    """供 Google Cloud Scheduler / 云主机 Cron / GitHub Actions 定时触发巡检与盘后校准。"""
+    """
+    供 GitHub Actions / 外部定时任务在每个交易小时唤醒 Cloud Run 执行幂等巡检：
+    - 默认 action='autopilot' 仅按服务端交易日/小时防呆与调仓周期幂等执行，带 180 秒防刷冷却
+    - 强制覆盖参数 (patrol/rebalance/calibrate) 需通过 Firebase Auth 校验
+    """
 
     async def post(self):
-        if not self.require_cron_auth():
-            return
         try:
             body = self.get_json_body()
-            action = str(body.get("action") or "").strip().lower()
+            action = str(body.get("action") or "autopilot").strip().lower()
             if action not in ("", "autopilot", "patrol", "rebalance", "calibrate"):
                 self.write_json({"ok": False, "error": f"不支持的 action: {action}"}, status=400)
                 return
+
             force_act = "" if action in ("", "autopilot") else action
+            if force_act:
+                if not self.require_firebase_auth():
+                    return
+            else:
+                now_ts = time.time()
+                if now_ts - self.ctx._last_cron_ts < 180.0:
+                    self.write_json(
+                        {
+                            "ok": True,
+                            "skipped": True,
+                            "reason": "距上次云端巡检不足 3 分钟，跳过重复触发",
+                        }
+                    )
+                    return
+                self.ctx._last_cron_ts = now_ts
+
             loop = tornado.ioloop.IOLoop.current()
             res = await loop.run_in_executor(
                 self.ctx.executor, self.ctx.run_autopilot_cycle, force_act
@@ -536,14 +570,14 @@ class CronTickHandler(BaseJsonHandler):
 
 class TestNotifyHandler(BaseJsonHandler):
     async def post(self):
-        if not self.require_api_auth():
+        if not self.require_firebase_auth():
             return
         loop = tornado.ioloop.IOLoop.current()
         res = await loop.run_in_executor(
             self.ctx.executor,
             self.ctx.notifier.send,
             "PlanA 云端实时告警通道连通性测试",
-            "恭喜！您的飞书/钉钉/企业微信/Telegram 实时监控告警通道已配置成功，盘中止损、自动调仓与盘后模型进化将第一时间推送。",
+            "恭喜！您的飞书/钉钉/企业微信/Telegram 实时监控告警通道已配置成功，盘中止损、每小时自动调仓与盘后模型进化将第一时间推送。",
             "TEST",
         )
         self.write_json(res, status=200 if res.get("ok") else 400)
@@ -572,7 +606,7 @@ class QuoteLookupHandler(BaseJsonHandler):
 
 class ManualOrderHandler(BaseJsonHandler):
     def post(self):
-        if not self.require_api_auth():
+        if not self.require_firebase_auth():
             return
         try:
             body = self.get_json_body()
@@ -601,6 +635,7 @@ class ManualOrderHandler(BaseJsonHandler):
                 reason=reason,
                 stop_loss_price=stop_loss,
             )
+            self.ctx.sync_cloud_state()
             self.write_json({"ok": True, "order": order_res})
         except OrderRejectedError as rej:
             self.write_json({"ok": False, "error": str(rej)}, status=400)
@@ -611,7 +646,7 @@ class ManualOrderHandler(BaseJsonHandler):
 
 class RebalanceHandler(BaseJsonHandler):
     def post(self):
-        if not self.require_api_auth():
+        if not self.require_firebase_auth():
             return
         try:
             body = self.get_json_body()
@@ -633,6 +668,7 @@ class RebalanceHandler(BaseJsonHandler):
                     f"触发 AI 调仓：成交 {len(res['executed_orders'])} 笔 ({res['model_version']})",
                     acct_id,
                 )
+            self.ctx.sync_cloud_state()
             self.write_json({"ok": True, "results": results})
         except Exception as exc:
             traceback.print_exc()
@@ -641,7 +677,7 @@ class RebalanceHandler(BaseJsonHandler):
 
 class ResetAccountHandler(BaseJsonHandler):
     def post(self):
-        if not self.require_api_auth():
+        if not self.require_firebase_auth():
             return
         try:
             body = self.get_json_body()
@@ -660,6 +696,7 @@ class ResetAccountHandler(BaseJsonHandler):
                         **{field: get_cn_now().strftime("%Y-%m-%d")}
                     )
             self.ctx.calibrator.log_event("ACCOUNT_RESET", f"重置模拟账户 {acct_id}", acct_id)
+            self.ctx.sync_cloud_state()
             self.write_json({"ok": True, "account_id": acct_id, "rebuild": rebuild_res})
         except Exception as exc:
             self.write_json({"ok": False, "error": str(exc)}, status=400)
@@ -667,7 +704,7 @@ class ResetAccountHandler(BaseJsonHandler):
 
 class RefreshBacktestHandler(BaseJsonHandler):
     async def post(self):
-        if not self.require_api_auth():
+        if not self.require_firebase_auth():
             return
         try:
             loop = tornado.ioloop.IOLoop.current()
@@ -678,7 +715,9 @@ class RefreshBacktestHandler(BaseJsonHandler):
                     sym: self.ctx.mds.get_cached_klines(sym, "2019-01-01")
                     for sym in self.ctx.universe_symbols
                 }
-                return self.ctx.compute_and_save_backtests()
+                bt = self.ctx.compute_and_save_backtests()
+                self.ctx.sync_cloud_state()
+                return bt
 
             bt = await loop.run_in_executor(self.ctx.executor, _do_refresh)
             self.write_json({"ok": True, "backtests": bt})
@@ -700,6 +739,7 @@ def make_app(ctx: QuantAppContext) -> tornado.web.Application:
         [
             (r"/", IndexPageHandler),
             (r"/api/health", HealthHandler, {"ctx": ctx}),
+            (r"/api/firebase-config", FirebaseConfigHandler, {"ctx": ctx}),
             (r"/api/dashboard", DashboardApiHandler, {"ctx": ctx}),
             (r"/api/autopilot/toggle", AutopilotToggleHandler, {"ctx": ctx}),
             (r"/api/calibrate", CalibrateModelHandler, {"ctx": ctx}),
@@ -721,20 +761,24 @@ def make_app(ctx: QuantAppContext) -> tornado.web.Application:
 
 def main():
     ctx = QuantAppContext()
-    ctx.ensure_initialized()
     app = make_app(ctx)
     app.listen(SERVER_PORT, address=SERVER_HOST)
+
+    # 立即监听端口后再在后台线程完成 Firestore 冷启恢复与首次行情预热，确保云端健康检查毫秒级就绪
+    ctx.executor.submit(ctx.ensure_initialized)
 
     # 启动每 60 秒一次的非阻塞 AI 盘中自动盯盘与模型自矫正守护定时器
     patrol_timer = tornado.ioloop.PeriodicCallback(ctx.autopilot_tick, 60_000)
     patrol_timer.start()
 
+    cs = ctx.cloud_store.status_summary()
     print("=" * 68, flush=True)
-    print("  PlanA v2.0 双轨 AI 量化实时模拟看板 + 云端非阻塞操盘守护已启动！", flush=True)
+    print("  PlanA v2.0 双轨 AI 量化实时模拟看板 + 云端每小时操盘守护已启动！", flush=True)
     print(f"  监听地址: http://{SERVER_HOST}:{SERVER_PORT}", flush=True)
     print(
-        f"  云端安全鉴权: {'已开启 (PLAN_A_API_TOKEN)' if API_TOKEN else '未开启 (本地模式)'} | "
-        f"实时告警推送: {ctx.notifier.detect_channel()}",
+        f"  Firestore 持久化: {'已启用 (' + cs['firestore_database'] + ')' if cs['firestore_active'] else '本地 SQLite 模式'} | "
+        f"Firebase 登录鉴权: {'已开启' if cs['firebase_auth_required'] else '本地免密'} | "
+        f"告警通道: {ctx.notifier.detect_channel()}",
         flush=True,
     )
     print("=" * 68, flush=True)

@@ -6,22 +6,20 @@
 
 ## 一、 快速启动方法
 
-### 1. 云端 VPS / Linux 服务器一键启动（推荐，保留持久化 SQLite + 实时告警）
+### 1. Google Cloud Run + Firestore + GitHub Actions 每小时自动巡检（免账单 7×24 云端方案）
+- 后端自动通过 `firebase-applet-config.json` 连接 **Firestore Enterprise (`plana-quant-db`)** 实现账本、持仓、日志与模型参数写穿持久化，并用 **Firebase Auth（Google 登录）** 保护所有操盘写接口。
+- 仓库内置 [.github/workflows/hourly_cloud_patrol.yml](.github/workflows/hourly_cloud_patrol.yml)，每个 A 股交易日开盘期间每小时（`09:35 / 10:30 / 11:20 / 13:05 / 14:00 / 14:45`）及收盘后（`15:10`）自动唤醒 Cloud Run `/api/cron/tick`：
+  - 关闭浏览器和本地电脑后仍会在云端自动盯盘、移动止损/破位斩仓、满周期调仓与盘后 Walk-Forward 模型自矫正。
+
+### 2. 自有云端 VPS / Linux 服务器 Docker 一键启动（保留 SQLite + 实时告警）
 ```bash
 cp .env.example .env
-# 编辑 .env，设置 PLAN_A_API_TOKEN（公网安全密钥）以及飞书/钉钉/企微/Telegram 推送 Webhook
+# 编辑 .env，按需填入飞书/钉钉/企微/Telegram 推送 Webhook
 docker compose up -d --build
 ```
 - 默认监听 `8868` 端口，数据与日报持久化挂载在 `./data` 和 `./reports`；容器内置 `/api/health` 健康检查与异常自动重启。
-- 若部署在无状态云平台（如 Cloud Run）或需要外部定时触发，可配置定时任务调用：
-  ```bash
-  curl -X POST https://<你的域名>/api/cron/tick \
-    -H "X-Cron-Secret: <你的密钥>" \
-    -H "Content-Type: application/json" \
-    -d '{"action":"autopilot"}'
-  ```
 
-### 2. 本地 Windows / Mac 启动
+### 3. 本地 Windows / Mac 启动
 - **方式 1（Windows 双击）**：双击 `启动量化看板.bat` 自动启动并打开页面。
 - **方式 2（命令行）**：
   ```bash

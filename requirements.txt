@@ -1,3 +1,5 @@
 numpy>=1.26.0
 requests>=2.31.0
 tornado>=6.4
+firebase-admin>=6.6.0
+pysqlite3-binary>=0.5.4; sys_platform == "linux"

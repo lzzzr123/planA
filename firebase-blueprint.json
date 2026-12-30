@@ -1,0 +1,111 @@
+{
+  "entities": {
+    "UserPreference": {
+      "title": "User Preference",
+      "description": "Authenticated user's personal dashboard display preferences",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner",
+          "maxLength": 128
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name",
+          "maxLength": 100
+        },
+        "defaultAccount": {
+          "type": "string",
+          "description": "Preferred default account tab (acct_etf_30k or acct_stock_150k)",
+          "maxLength": 32
+        },
+        "autoRefresh": {
+          "type": "boolean",
+          "description": "Whether dashboard auto-refresh is enabled"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "Last update timestamp in ISO format",
+          "maxLength": 40
+        }
+      },
+      "required": ["uid", "defaultAccount", "autoRefresh", "updatedAt"]
+    },
+    "QuantStateDocument": {
+      "title": "Quant State Document",
+      "description": "Server-authoritative PlanA state documents (model_params, autopilot_settings, backtest_summary)",
+      "type": "object",
+      "properties": {
+        "updated_at": {
+          "type": "string",
+          "description": "Last server update timestamp",
+          "maxLength": 40
+        }
+      },
+      "required": ["updated_at"]
+    },
+    "PaperAccount": {
+      "title": "Paper Account",
+      "description": "Server-authoritative simulated A-share trading account ledger",
+      "type": "object",
+      "properties": {
+        "account_id": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 128 },
+        "cash": { "type": "number" },
+        "peak_equity": { "type": "number" },
+        "max_drawdown_pct": { "type": "number" }
+      },
+      "required": ["account_id", "name", "cash"]
+    },
+    "PaperPosition": {
+      "title": "Paper Position",
+      "description": "Server-authoritative simulated holding with T+1 lock and trailing stop price",
+      "type": "object",
+      "properties": {
+        "account_id": { "type": "string", "maxLength": 64 },
+        "symbol": { "type": "string", "maxLength": 16 },
+        "total_qty": { "type": "number" },
+        "avg_cost": { "type": "number" },
+        "stop_loss_price": { "type": "number" }
+      },
+      "required": ["account_id", "symbol", "total_qty", "avg_cost"]
+    },
+    "PaperOrder": {
+      "title": "Paper Order",
+      "description": "Server-authoritative immutable trade execution record",
+      "type": "object",
+      "properties": {
+        "account_id": { "type": "string", "maxLength": 64 },
+        "symbol": { "type": "string", "maxLength": 16 },
+        "side": { "type": "string", "maxLength": 8 },
+        "qty": { "type": "number" },
+        "fill_price": { "type": "number" },
+        "trade_time": { "type": "string", "maxLength": 32 }
+      },
+      "required": ["account_id", "symbol", "side", "qty", "fill_price", "trade_time"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "UserPreference",
+      "description": "Per-user dashboard preferences owned strictly by userId"
+    },
+    "/plana_state/{docId}": {
+      "schema": "QuantStateDocument",
+      "description": "Server-managed PlanA model parameters and autopilot scheduler state"
+    },
+    "/plana_accounts/{accountId}": {
+      "schema": "PaperAccount",
+      "description": "Server-managed simulated trading account balances and risk stats"
+    },
+    "/plana_positions/{positionId}": {
+      "schema": "PaperPosition",
+      "description": "Server-managed active positions"
+    },
+    "/plana_orders/{orderId}": {
+      "schema": "PaperOrder",
+      "description": "Server-managed execution audit log"
+    }
+  }
+}

@@ -10,7 +10,10 @@ from contextlib import contextmanager
 import datetime as dt
 import json
 import re
-import sqlite3
+try:
+    import sqlite3
+except ImportError:
+    from pysqlite3 import dbapi2 as sqlite3  # type: ignore
 import time
 from typing import Dict, List, Optional, Tuple
 
