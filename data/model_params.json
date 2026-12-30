@@ -1,0 +1,22 @@
+{
+  "version": "v1.1.0",
+  "updated_at": "2026-12-30 12:31:50",
+  "note": "自适应校准升级: ETF.core_weight: 0.35 → 0.3, ETF.mom_w20: 0.55 → 0.6, ETF.rebalance_days: 5 → 4, 主板.mom_w20: 0.6 → 0.45, 主板.stop_atr_mult: 2.2 → 2.4",
+  "etf_core_satellite": {
+    "core_weight": 0.3,
+    "top_k": 2,
+    "mom_w20": 0.6,
+    "rsi_max": 83.0,
+    "stop_ma20_mult": 0.972,
+    "rebalance_days": 4
+  },
+  "stock_trend_swing": {
+    "bull_max_slots": 4,
+    "bear_max_slots": 1,
+    "mom_w20": 0.45,
+    "rsi_max": 78.0,
+    "stop_atr_mult": 2.4,
+    "risk_per_trade": 0.016,
+    "rebalance_days": 5
+  }
+}
