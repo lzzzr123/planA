@@ -10,7 +10,10 @@ from contextlib import contextmanager
 import datetime as dt
 import json
 import re
-import sqlite3
+try:
+    import sqlite3
+except ImportError:
+    from pysqlite3 import dbapi2 as sqlite3  # type: ignore
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -323,6 +326,25 @@ class MarketDataService:
                 continue
         return bars
 
+    @staticmethod
+    def _build_sync_windows(
+        start_date: str, end_date: str, step_days: int = 700, overlap_days: int = 20
+    ) -> List[Tuple[str, str]]:
+        """将任意起止日期拆分为约 2 年一段（每段 < 520 交易日，安全低于腾讯 640 根上限）并带重叠对齐窗。"""
+        start_d = dt.date.fromisoformat(start_date) - dt.timedelta(days=15)
+        end_d = dt.date.fromisoformat(end_date)
+        if start_d >= end_d:
+            return [(start_d.isoformat(), end_d.isoformat())]
+        windows: List[Tuple[str, str]] = []
+        cursor = start_d
+        while cursor <= end_d:
+            w_end = min(end_d, cursor + dt.timedelta(days=step_days))
+            windows.append((cursor.isoformat(), w_end.isoformat()))
+            if w_end >= end_d:
+                break
+            cursor = w_end - dt.timedelta(days=overlap_days)
+        return windows
+
     def sync_historical_klines(
         self,
         symbol: str,
@@ -372,18 +394,11 @@ class MarketDataService:
                 self._save_bars(symbol, recent_bars)
             return self.get_cached_klines(symbol, start_date, end_date)
 
-        # 全量分段拉取（每段约2年，段间重叠15天用于无缝复权对齐）
-        windows = [
-            ("2018-12-15", "2020-12-31"),
-            ("2020-12-15", "2022-12-31"),
-            ("2022-12-15", "2024-12-31"),
-            ("2024-12-15", end_date),
-        ]
+        # 全量动态分段拉取（每段约2年，段间重叠20天用于无缝复权对齐，永久避免2027+超出640根上限）
+        windows = self._build_sync_windows(start_date, end_date)
         chunks: List[List[Dict[str, object]]] = []
         for w_start, w_end in windows:
-            if w_start > end_date:
-                continue
-            bars = self._fetch_kline_window(symbol, w_start, min(w_end, end_date))
+            bars = self._fetch_kline_window(symbol, w_start, w_end)
             if bars:
                 chunks.append(bars)
 

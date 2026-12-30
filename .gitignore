@@ -12,3 +12,4 @@ env/
 *.db-shm
 .DS_Store
 Thumbs.db
+vendor/

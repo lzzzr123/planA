@@ -13,7 +13,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
-import sqlite3
+try:
+    import sqlite3
+except ImportError:
+    from pysqlite3 import dbapi2 as sqlite3  # type: ignore
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -79,10 +82,23 @@ class QuantCalibrator:
                     last_morning_run TEXT NOT NULL DEFAULT '',
                     last_afternoon_run TEXT NOT NULL DEFAULT '',
                     last_calibration_date TEXT NOT NULL DEFAULT '',
-                    last_patrol_time TEXT NOT NULL DEFAULT ''
+                    last_patrol_time TEXT NOT NULL DEFAULT '',
+                    last_etf_rebalance_date TEXT NOT NULL DEFAULT '',
+                    last_stock_rebalance_date TEXT NOT NULL DEFAULT '',
+                    last_hourly_slot TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
+            # 兼容存量数据库平滑升级：补齐按账户记录上次调仓日期与每小时巡检槽位字段
+            existing_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(autopilot_settings)").fetchall()
+            }
+            for new_col in ("last_etf_rebalance_date", "last_stock_rebalance_date", "last_hourly_slot"):
+                if new_col not in existing_cols:
+                    conn.execute(
+                        f"ALTER TABLE autopilot_settings ADD COLUMN {new_col} TEXT NOT NULL DEFAULT ''"
+                    )
             row = conn.execute("SELECT id FROM autopilot_settings WHERE id = 1").fetchone()
             if not row:
                 conn.execute("INSERT INTO autopilot_settings (id, enabled) VALUES (1, 1)")
@@ -130,6 +146,9 @@ class QuantCalibrator:
             "last_afternoon_run": r["last_afternoon_run"],
             "last_calibration_date": r["last_calibration_date"],
             "last_patrol_time": r["last_patrol_time"],
+            "last_etf_rebalance_date": r["last_etf_rebalance_date"],
+            "last_stock_rebalance_date": r["last_stock_rebalance_date"],
+            "last_hourly_slot": r["last_hourly_slot"],
         }
 
     def update_autopilot_settings(self, **kwargs) -> Dict[str, object]:
@@ -142,6 +161,9 @@ class QuantCalibrator:
             "last_afternoon_run",
             "last_calibration_date",
             "last_patrol_time",
+            "last_etf_rebalance_date",
+            "last_stock_rebalance_date",
+            "last_hourly_slot",
         }
         updates = {k: (int(v) if isinstance(v, bool) else v) for k, v in kwargs.items() if k in allowed}
         if updates:
@@ -287,24 +309,96 @@ class QuantCalibrator:
 
     @staticmethod
     def _score_backtest(bt: Dict[str, object], max_dd_cap: float) -> float:
-        fm = bt.get("full_metrics") or {}
+        """
+        严格互斥双窗口评分（历史锚定段 in_sample + 近期验证段 out_sample，无区间重叠重复计分），
+        同时约束最大回撤安全线与换手磨损，防止高换手过拟合。
+        """
+        ism = bt.get("in_sample_metrics") or {}
         osm = bt.get("out_sample_metrics") or {}
-        if not fm or not osm:
+        fm = bt.get("full_metrics") or {}
+        if not ism or not osm or not fm:
             return -999.0
-        full_dd = float(fm.get("max_drawdown_pct", 99.0))
+        is_dd = float(ism.get("max_drawdown_pct", 99.0))
         oos_dd = float(osm.get("max_drawdown_pct", 99.0))
-        # 硬风控红线：若全周期回撤突破上限，直接惩罚淘汰，绝不为了高收益牺牲生存率！
-        penalty = max(0.0, full_dd - max_dd_cap) * 3.0
+        full_dd = float(fm.get("max_drawdown_pct", 99.0))
+        orders = float(bt.get("order_count", 0))
+
+        # 硬风控红线：全周期及近期窗口任一突破回撤上限即强惩罚淘汰
+        dd_penalty = (
+            max(0.0, full_dd - max_dd_cap) * 3.5
+            + max(0.0, oos_dd - max_dd_cap) * 2.5
+        )
+        # 温和换手惩罚：同等收益下优先更低磨损的稳定参数
+        turnover_penalty = 0.003 * orders
         score = (
-            0.45 * float(fm.get("cagr_pct", 0.0))
-            + 0.55 * float(osm.get("cagr_pct", 0.0))
-            + 5.0 * float(fm.get("sharpe_ratio", 0.0))
-            + 4.0 * float(osm.get("sharpe_ratio", 0.0))
-            - 0.50 * full_dd
-            - 0.45 * oos_dd
-            - penalty
+            0.40 * float(ism.get("cagr_pct", 0.0))
+            + 0.50 * float(osm.get("cagr_pct", 0.0))
+            + 5.5 * float(ism.get("sharpe_ratio", 0.0))
+            + 6.0 * float(osm.get("sharpe_ratio", 0.0))
+            + 3.0 * float(fm.get("calmar_ratio", 0.0))
+            - 0.40 * is_dd
+            - 0.50 * oos_dd
+            - dd_penalty
+            - turnover_penalty
         )
         return round(score, 4)
+
+    @staticmethod
+    def _build_etf_candidates(ic_report: Dict[str, object]) -> List[Dict[str, object]]:
+        """根据近 60 日 ETF 因子 IC 动态构造受控搜索邻域（真 IC 引导，拒绝盲目穷举）。"""
+        etf_ic = ic_report.get("etf_pool_ic") or {}
+        m20_ic = float(etf_ic.get("mom20_ic", 0.0))
+        m60_ic = float(etf_ic.get("mom60_ic", 0.0))
+        lv_ic = float(etf_ic.get("lowvol_ic", 0.0))
+
+        # 稳态基准邻域（全部继承 v2.0 双均线 MA60 + 混合动量确认）
+        candidates: List[Dict[str, object]] = [
+            {"mom_w20": 0.55, "rebalance_days": 5, "core_weight": 0.35, "hold_hysteresis": 0.0, "require_ma60": True, "use_blend_filter": True},
+            {"mom_w20": 0.50, "rebalance_days": 5, "core_weight": 0.35, "hold_hysteresis": 0.15, "require_ma60": True, "use_blend_filter": True},
+            {"mom_w20": 0.55, "rebalance_days": 5, "core_weight": 0.35, "hold_hysteresis": 0.20, "require_ma60": True, "use_blend_filter": False},
+        ]
+        # 若中期 60 日趋势 IC 占优：向中线权重与防抖滞回倾斜
+        if m60_ic > m20_ic + 0.03:
+            candidates.extend([
+                {"mom_w20": 0.45, "rebalance_days": 5, "core_weight": 0.35, "hold_hysteresis": 0.10, "require_ma60": True, "use_blend_filter": True},
+                {"mom_w20": 0.40, "rebalance_days": 6, "core_weight": 0.35, "hold_hysteresis": 0.15, "require_ma60": True, "use_blend_filter": True},
+            ])
+        # 若短期 20 日动量 IC 活跃：允许略偏灵敏的短期动量权重
+        elif m20_ic > 0.05:
+            candidates.extend([
+                {"mom_w20": 0.60, "rebalance_days": 5, "core_weight": 0.35, "hold_hysteresis": 0.0, "require_ma60": True, "use_blend_filter": True},
+                {"mom_w20": 0.65, "rebalance_days": 5, "core_weight": 0.30, "hold_hysteresis": 0.10, "require_ma60": True, "use_blend_filter": True},
+            ])
+        # 若低波防御因子 IC 占优：补充高红利压舱候选
+        if lv_ic > 0.05:
+            candidates.append(
+                {"mom_w20": 0.50, "rebalance_days": 5, "core_weight": 0.40, "hold_hysteresis": 0.15, "require_ma60": True, "use_blend_filter": True}
+            )
+        return candidates
+
+    @staticmethod
+    def _build_stock_candidates(ic_report: Dict[str, object]) -> List[Dict[str, object]]:
+        """根据近 60 日主板个股因子 IC 动态构造受控搜索邻域。"""
+        stk_ic = ic_report.get("stock_pool_ic") or {}
+        m20_ic = float(stk_ic.get("mom20_ic", 0.0))
+        m60_ic = float(stk_ic.get("mom60_ic", 0.0))
+        lv_ic = float(stk_ic.get("lowvol_ic", 0.0))
+
+        candidates: List[Dict[str, object]] = [
+            {"mom_w20": 0.45, "stop_atr_mult": 2.4, "rebalance_days": 5, "bear_max_slots": 1, "ma20_rebal_mult": 0.985, "require_rs_vs_bench": True, "max_per_sector": 2},
+            {"mom_w20": 0.50, "stop_atr_mult": 2.4, "rebalance_days": 5, "bear_max_slots": 1, "ma20_rebal_mult": 0.985, "require_rs_vs_bench": True, "max_per_sector": 2},
+            {"mom_w20": 0.40, "stop_atr_mult": 2.5, "rebalance_days": 5, "bear_max_slots": 1, "ma20_rebal_mult": 0.985, "require_rs_vs_bench": True, "max_per_sector": 2},
+        ]
+        if lv_ic > 0.05:
+            candidates.extend([
+                {"mom_w20": 0.45, "stop_atr_mult": 2.5, "rebalance_days": 5, "bear_max_slots": 0, "rsi_max": 76.0, "ma20_rebal_mult": 0.985, "require_rs_vs_bench": True, "max_per_sector": 2},
+                {"mom_w20": 0.40, "stop_atr_mult": 2.6, "rebalance_days": 5, "bear_max_slots": 1, "rsi_max": 76.0, "ma20_rebal_mult": 0.985, "require_rs_vs_bench": True, "max_per_sector": 2},
+            ])
+        if m20_ic > 0.04 and m20_ic >= m60_ic:
+            candidates.append(
+                {"mom_w20": 0.60, "stop_atr_mult": 2.2, "rebalance_days": 5, "bear_max_slots": 1, "rsi_max": 78.0, "ma20_rebal_mult": 0.985, "require_rs_vs_bench": True, "max_per_sector": 2}
+            )
+        return candidates
 
     def run_calibration(
         self,
@@ -313,13 +407,18 @@ class QuantCalibrator:
         apply_changes: bool = True,
     ) -> Dict[str, object]:
         """
-        对 ETF 策略与主板个股策略执行滚动防过拟合参数校准。
+        对 ETF 策略与主板个股策略执行严格互斥双窗口 Walk-Forward + IC 引导参数自矫正。
+        修复旧版循环内滚动比较阈值带来的顺序依赖缺陷：先全局评估所有候选，再统一检验滞回升级门槛。
         """
         cur_params = load_model_params()
-        old_ver = str(cur_params.get("version", "v1.0.0"))
+        old_ver = str(cur_params.get("version", "v2.0.0"))
         ic_report = self.compute_rolling_factor_ic(klines_by_symbol, window_days=60)
+        ic_120 = self.compute_rolling_factor_ic(klines_by_symbol, window_days=120)
+        ic_report["window_120_ic"] = {
+            "etf_pool_ic": ic_120["etf_pool_ic"],
+            "stock_pool_ic": ic_120["stock_pool_ic"],
+        }
 
-        # 预先对齐面板，极大加速候选参数网格评估（毫秒级）
         etf_aligned = prepare_aligned_panel(
             klines_by_symbol, [x["symbol"] for x in ETF_UNIVERSE], BENCHMARK_SYMBOL
         )
@@ -327,9 +426,10 @@ class QuantCalibrator:
             klines_by_symbol, [x["symbol"] for x in STOCK_UNIVERSE], BENCHMARK_SYMBOL
         )
 
-        # 近 18 个月滚动样本外适应窗口起点
+        # 近 18 个月互斥样本外适应窗口起点
         all_dates = etf_aligned["dates"]
         recent_split = all_dates[max(120, len(all_dates) - 360)]
+        hysteresis_margin = 1.0  # 必须全局综合分显著超出当前参数 >= 1.0 才升级
 
         # ---------------- 1. 校准账户 A (ETF 核心卫星策略) ----------------
         cur_etf_p = dict(cur_params["etf_core_satellite"])
@@ -340,17 +440,11 @@ class QuantCalibrator:
             override_params=cur_etf_p,
             prealigned=etf_aligned,
         )
-        best_etf_score = self._score_backtest(base_etf_bt, max_dd_cap=19.5)
-        best_etf_p = dict(cur_etf_p)
+        base_etf_score = self._score_backtest(base_etf_bt, max_dd_cap=16.5)
+        top_etf_score = base_etf_score
+        top_etf_p = dict(cur_etf_p)
 
-        # 根据近期 IC 构造受控候选邻域（不做盲目暴力穷举，防止过拟合历史噪音）
-        etf_candidates = [
-            {"mom_w20": 0.40, "rebalance_days": 5, "core_weight": 0.35},
-            {"mom_w20": 0.55, "rebalance_days": 5, "core_weight": 0.35},
-            {"mom_w20": 0.70, "rebalance_days": 5, "core_weight": 0.35},
-            {"mom_w20": 0.50, "rebalance_days": 8, "core_weight": 0.40},
-            {"mom_w20": 0.60, "rebalance_days": 4, "core_weight": 0.30},
-        ]
+        etf_candidates = self._build_etf_candidates(ic_report)
         for cand in etf_candidates:
             trial_p = dict(cur_etf_p, **cand)
             bt = run_backtest(
@@ -360,11 +454,14 @@ class QuantCalibrator:
                 override_params=trial_p,
                 prealigned=etf_aligned,
             )
-            sc = self._score_backtest(bt, max_dd_cap=19.5)
-            # 滞回升级阈值 0.65：必须显著优于现行参数才更新
-            if sc > best_etf_score + 0.65:
-                best_etf_score = sc
-                best_etf_p = trial_p
+            sc = self._score_backtest(bt, max_dd_cap=16.5)
+            if sc > top_etf_score:
+                top_etf_score = sc
+                top_etf_p = trial_p
+
+        best_etf_p = (
+            top_etf_p if (top_etf_score > base_etf_score + hysteresis_margin) else dict(cur_etf_p)
+        )
 
         # ---------------- 2. 校准账户 B (主板强势股波段策略) ----------------
         cur_stk_p = dict(cur_params["stock_trend_swing"])
@@ -375,16 +472,11 @@ class QuantCalibrator:
             override_params=cur_stk_p,
             prealigned=stock_aligned,
         )
-        best_stk_score = self._score_backtest(base_stk_bt, max_dd_cap=23.5)
-        best_stk_p = dict(cur_stk_p)
+        base_stk_score = self._score_backtest(base_stk_bt, max_dd_cap=20.0)
+        top_stk_score = base_stk_score
+        top_stk_p = dict(cur_stk_p)
 
-        stk_candidates = [
-            {"mom_w20": 0.45, "stop_atr_mult": 2.4, "rebalance_days": 5, "bear_max_slots": 1},
-            {"mom_w20": 0.60, "stop_atr_mult": 2.2, "rebalance_days": 5, "bear_max_slots": 1},
-            {"mom_w20": 0.70, "stop_atr_mult": 2.0, "rebalance_days": 5, "bear_max_slots": 0},
-            {"mom_w20": 0.55, "stop_atr_mult": 2.5, "rebalance_days": 8, "bear_max_slots": 0},
-            {"mom_w20": 0.65, "stop_atr_mult": 2.2, "rebalance_days": 4, "bear_max_slots": 1},
-        ]
+        stk_candidates = self._build_stock_candidates(ic_report)
         for cand in stk_candidates:
             trial_p = dict(cur_stk_p, **cand)
             bt = run_backtest(
@@ -394,10 +486,14 @@ class QuantCalibrator:
                 override_params=trial_p,
                 prealigned=stock_aligned,
             )
-            sc = self._score_backtest(bt, max_dd_cap=23.5)
-            if sc > best_stk_score + 0.65:
-                best_stk_score = sc
-                best_stk_p = trial_p
+            sc = self._score_backtest(bt, max_dd_cap=20.0)
+            if sc > top_stk_score:
+                top_stk_score = sc
+                top_stk_p = trial_p
+
+        best_stk_p = (
+            top_stk_p if (top_stk_score > base_stk_score + hysteresis_margin) else dict(cur_stk_p)
+        )
 
         # 结合模拟账户实际回撤反馈微调单笔风险敞口
         if broker is not None:
@@ -416,15 +512,32 @@ class QuantCalibrator:
             if cur_stk_p.get(k) != v:
                 changed_diffs.append(f"主板.{k}: {cur_stk_p.get(k)} → {v}")
 
+        wf_audit = {
+            "split_date": recent_split,
+            "hysteresis_margin": hysteresis_margin,
+            "etf": {
+                "base_score": base_etf_score,
+                "best_candidate_score": top_etf_score,
+                "delta": round(top_etf_score - base_etf_score, 4),
+                "candidates_tested": len(etf_candidates),
+            },
+            "stock": {
+                "base_score": base_stk_score,
+                "best_candidate_score": top_stk_score,
+                "delta": round(top_stk_score - base_stk_score, 4),
+                "candidates_tested": len(stk_candidates),
+            },
+        }
+
         upgraded = len(changed_diffs) > 0 and apply_changes
         new_ver = self._bump_version(old_ver) if upgraded else old_ver
         new_params = {
             "version": new_ver,
             "updated_at": get_cn_now().strftime("%Y-%m-%d %H:%M:%S"),
             "note": (
-                f"自适应校准升级: {', '.join(changed_diffs)}"
+                f"Walk-Forward 自适应升级: {', '.join(changed_diffs)}"
                 if upgraded
-                else f"体检稳健无需变更 ({ic_report['interpretation'][:45]}...)"
+                else f"Walk-Forward 校验稳健无需变更 (ETF Δ={wf_audit['etf']['delta']:+.2f}, 主板 Δ={wf_audit['stock']['delta']:+.2f})"
             ),
             "etf_core_satellite": best_etf_p if upgraded else cur_etf_p,
             "stock_trend_swing": best_stk_p if upgraded else cur_stk_p,
@@ -432,7 +545,6 @@ class QuantCalibrator:
 
         if upgraded:
             save_model_params(new_params)
-            # 同步更新回测缓存供前端看板即时展示最新模型曲线
             bt_cache = {
                 "acct_etf_30k": run_backtest("acct_etf_30k", klines_by_symbol),
                 "acct_stock_150k": run_backtest("acct_stock_150k", klines_by_symbol),
@@ -440,31 +552,49 @@ class QuantCalibrator:
             (DATA_DIR / "backtest_cache.json").write_text(
                 json.dumps(bt_cache, ensure_ascii=False, indent=2), encoding="utf-8"
             )
-            summary = f"模型升级 {old_ver} → {new_ver}：{'; '.join(changed_diffs)}"
+            summary = (
+                f"模型升级 {old_ver} → {new_ver}：{'; '.join(changed_diffs)} "
+                f"(WF提升 ETF {wf_audit['etf']['delta']:+.2f} / 主板 {wf_audit['stock']['delta']:+.2f})"
+            )
+        elif changed_diffs and not apply_changes:
+            summary = (
+                f"试算发现可升级方案（未应用）：{'; '.join(changed_diffs)} "
+                f"(WF提升 ETF {wf_audit['etf']['delta']:+.2f} / 主板 {wf_audit['stock']['delta']:+.2f})"
+            )
         else:
-            summary = f"模型保持 {old_ver} 最优稳态（近期因子诊断：{ic_report['interpretation']}）"
+            summary = (
+                f"模型保持 {old_ver} 最优稳态（WF检验 ETF Δ={wf_audit['etf']['delta']:+.2f}, "
+                f"主板 Δ={wf_audit['stock']['delta']:+.2f} < 升级阈值 {hysteresis_margin}；"
+                f"近期因子诊断：{ic_report['interpretation']}）"
+            )
 
         now_s = get_cn_now().strftime("%Y-%m-%d %H:%M:%S")
-        with self._conn() as conn:
-            conn.execute(
-                """
-                INSERT INTO calibration_logs
-                (cal_time, old_version, new_version, upgraded, factor_ic_json, old_params_json, new_params_json, summary)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    now_s,
-                    old_ver,
-                    new_ver,
-                    1 if upgraded else 0,
-                    json.dumps(ic_report, ensure_ascii=False),
-                    json.dumps(cur_params, ensure_ascii=False),
-                    json.dumps(new_params, ensure_ascii=False),
-                    summary,
-                ),
+        if apply_changes:
+            with self._conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO calibration_logs
+                    (cal_time, old_version, new_version, upgraded, factor_ic_json, old_params_json, new_params_json, summary)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        now_s,
+                        old_ver,
+                        new_ver,
+                        1 if upgraded else 0,
+                        json.dumps(ic_report, ensure_ascii=False),
+                        json.dumps(cur_params, ensure_ascii=False),
+                        json.dumps(new_params, ensure_ascii=False),
+                        summary,
+                    ),
+                )
+            self.update_autopilot_settings(last_calibration_date=now_s[:10])
+            self.log_event(
+                "MODEL_CALIBRATION",
+                summary,
+                "ALL",
+                {"ic": ic_report, "diffs": changed_diffs, "walk_forward": wf_audit},
             )
-        self.update_autopilot_settings(last_calibration_date=now_s[:10])
-        self.log_event("MODEL_CALIBRATION", summary, "ALL", {"ic": ic_report, "diffs": changed_diffs})
 
         return {
             "cal_time": now_s,
@@ -473,6 +603,7 @@ class QuantCalibrator:
             "upgraded": upgraded,
             "diffs": changed_diffs,
             "factor_ic": ic_report,
+            "walk_forward": wf_audit,
             "summary": summary,
             "active_params": new_params,
         }
