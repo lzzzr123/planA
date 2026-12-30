@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
@@ -28,9 +28,9 @@ from paper_broker import OrderRejectedError, PaperBroker
 MODEL_PARAMS_PATH = DATA_DIR / "model_params.json"
 
 DEFAULT_MODEL_PARAMS: Dict[str, object] = {
-    "version": "v1.0.0",
-    "updated_at": "2026-12-30 11:30:00",
-    "note": "初始基准参数（核心卫星ETF轮动 + 主板ATR风险定仓波段）",
+    "version": "v2.0.0",
+    "updated_at": "2026-12-30 14:30:00",
+    "note": "v2.0 双轨结构升级：ETF双均线(MA20+MA60)与混合动量过滤 + 主板相对沪深300强度/MA20缓冲/同板块上限风控",
     "etf_core_satellite": {
         "core_weight": 0.35,
         "top_k": 2,
@@ -38,15 +38,21 @@ DEFAULT_MODEL_PARAMS: Dict[str, object] = {
         "rsi_max": 83.0,
         "stop_ma20_mult": 0.972,
         "rebalance_days": 5,
+        "require_ma60": True,
+        "use_blend_filter": True,
+        "hold_hysteresis": 0.0,
     },
     "stock_trend_swing": {
         "bull_max_slots": 4,
         "bear_max_slots": 1,
-        "mom_w20": 0.60,
+        "mom_w20": 0.45,
         "rsi_max": 78.0,
-        "stop_atr_mult": 2.2,
+        "stop_atr_mult": 2.4,
         "risk_per_trade": 0.016,
         "rebalance_days": 5,
+        "ma20_rebal_mult": 0.985,
+        "require_rs_vs_bench": True,
+        "max_per_sector": 2,
     },
 }
 
@@ -237,6 +243,7 @@ def evaluate_etf_targets_at(
     panel: Dict[str, Dict[str, np.ndarray]],
     idx: int,
     strat_params: Optional[Dict[str, object]] = None,
+    held_symbols: Optional[Set[str]] = None,
 ) -> Tuple[Dict[str, float], List[Dict[str, object]], str]:
     p = strat_params or load_model_params()["etf_core_satellite"]
     core_w = float(p.get("core_weight", 0.35))
@@ -245,6 +252,9 @@ def evaluate_etf_targets_at(
     mom_w60 = round(1.0 - mom_w20, 4)
     rsi_max = float(p.get("rsi_max", 83.0))
     stop_ma20_mult = float(p.get("stop_ma20_mult", 0.972))
+    require_ma60 = bool(p.get("require_ma60", True))
+    use_blend_filter = bool(p.get("use_blend_filter", True))
+    hold_hysteresis = float(p.get("hold_hysteresis", 0.0))
 
     sat_total_w = round(0.95 - core_w, 4)  # 预留 5% 现金缓冲
     slot_w = round(sat_total_w / top_k, 4)
@@ -311,11 +321,18 @@ def evaluate_etf_targets_at(
         r60 = c_now / c_60 - 1.0
         vol = float(d["vol20"][idx]) if not np.isnan(d["vol20"][idx]) else 0.18
         ma20_val = float(d["ma20"][idx])
+        ma60_val = float(d["ma60"][idx])
         rsi_val = float(d["rsi14"][idx])
         atr_val = float(d["atr14"][idx]) if not np.isnan(d["atr14"][idx]) else c_now * 0.02
 
-        score = (mom_w20 * r20 + mom_w60 * r60) / max(vol, 0.08)
-        trend_pass = (c_now > ma20_val) and (r20 > 0.003) and (rsi_val < rsi_max)
+        blend_mom = mom_w20 * r20 + mom_w60 * r60
+        score = blend_mom / max(vol, 0.08)
+        if held_symbols and sym in held_symbols and hold_hysteresis > 0.0 and score > 0.0:
+            score *= 1.0 + hold_hysteresis
+
+        mom_ok = (blend_mom > 0.005) if use_blend_filter else (r20 > 0.003)
+        ma60_ok = (c_now >= ma60_val * 0.99) if require_ma60 else True
+        trend_pass = (c_now > ma20_val) and mom_ok and ma60_ok and (rsi_val < rsi_max)
         sl_px = max(ma20_val * stop_ma20_mult, c_now - 2.4 * atr_val)
 
         scored_offensive.append(
@@ -326,7 +343,7 @@ def evaluate_etf_targets_at(
                 "t_plus": SYMBOL_META[sym]["t_plus"],
                 "close": round(c_now, 4),
                 "ma20": round(ma20_val, 4),
-                "ma60": round(float(d["ma60"][idx]), 4),
+                "ma60": round(ma60_val, 4),
                 "ret20_pct": round(r20 * 100.0, 2),
                 "rsi14": round(rsi_val, 1),
                 "score": round(score, 3),
@@ -376,12 +393,12 @@ def evaluate_etf_targets_at(
 
     if len(winners) == top_k:
         names = "、".join(w["name"] for w in winners)
-        regime_note = f"进攻态：核心红利({core_w*100:.0f}%) + 动量锋线 ({names})"
+        regime_note = f"进攻态：核心红利({core_w*100:.0f}%) + 双均线动量锋线 ({names})"
     elif len(winners) >= 1:
         names = "、".join(w["name"] for w in winners)
-        regime_note = f"半攻半守：仅 {names} 趋势达标，其余仓位自动停泊债券ETF(511220)避险"
+        regime_note = f"半攻半守：仅 {names} 通过MA20/MA60双趋势确认，其余仓位停泊债券ETF(511220)避险"
     else:
-        regime_note = "全面防守态：所有权益/商品进攻ETF均跌破趋势线，自动切入债券ETF(511220)锁住本金！"
+        regime_note = "全面防守态：所有权益/商品进攻ETF均跌破双趋势线，自动切入债券ETF(511220)锁住本金！"
 
     return targets, diagnostics, regime_note
 
@@ -394,14 +411,20 @@ def evaluate_stock_candidates_at(
     p = strat_params or load_model_params()["stock_trend_swing"]
     bull_slots = int(p.get("bull_max_slots", 4))
     bear_slots = int(p.get("bear_max_slots", 1))
-    mom_w20 = float(p.get("mom_w20", 0.60))
+    mom_w20 = float(p.get("mom_w20", 0.45))
     mom_w60 = round(1.0 - mom_w20, 4)
     rsi_max = float(p.get("rsi_max", 78.0))
-    stop_atr_mult = float(p.get("stop_atr_mult", 2.2))
+    stop_atr_mult = float(p.get("stop_atr_mult", 2.4))
+    require_rs_vs_bench = bool(p.get("require_rs_vs_bench", True))
+    max_per_sector = int(p.get("max_per_sector", 2))
 
     bench = panel[BENCHMARK_SYMBOL]
     max_slots = bull_slots
-    regime_note = f"大盘多头健康：允许满额配置最多 {bull_slots} 只主板趋势领涨股"
+    regime_note = f"大盘多头健康：允许满额配置最多 {bull_slots} 只主板相对强势龙头（同板块上限 {max_per_sector} 只）"
+    bench_r20 = 0.0
+    if idx >= 20 and not np.isnan(bench["close"][idx]) and bench["close"][idx - 20] > 0:
+        bench_r20 = float(bench["close"][idx]) / float(bench["close"][idx - 20]) - 1.0
+
     if idx >= 60 and not np.isnan(bench["ma60"][idx]):
         b_c = float(bench["close"][idx])
         b_ma20 = float(bench["ma20"][idx])
@@ -409,7 +432,7 @@ def evaluate_stock_candidates_at(
         if b_c < b_ma20 and b_c < b_ma60:
             max_slots = bear_slots
             regime_note = (
-                f"大盘空头弱势（沪深300跌破MA20与MA60）：风控总闸启动，最多仅留 {bear_slots} 只抗跌股，重仓现金防守！"
+                f"大盘空头弱势（沪深300跌破MA20与MA60）：风控总闸启动，最多仅留 {bear_slots} 只抗跌强势股，重仓现金防守！"
             )
         elif b_c < b_ma60:
             max_slots = max(1, bull_slots // 2)
@@ -445,11 +468,13 @@ def evaluate_stock_candidates_at(
         vol_boost = min(1.25, max(0.85, v5 / v20))
 
         raw_score = ((mom_w20 * r20 + mom_w60 * r60) / max(vol, 0.14)) * vol_boost
+        rs_ok = (r20 > bench_r20) if require_rs_vs_bench else True
         entry_pass = (
             (c_now > ma20_val)
             and (ma20_val >= ma60_val * 0.99)
             and (r20 > 0.015)
             and (46.0 <= rsi_val <= rsi_max)
+            and rs_ok
         )
         stop_dist = max(stop_atr_mult * atr_val, c_now * 0.065)
         sl_px = max(0.01, c_now - stop_dist)
@@ -460,11 +485,13 @@ def evaluate_stock_candidates_at(
                 "code": item["code"],
                 "name": item["name"],
                 "sector": item["sector"],
+                "macro_sector": item.get("macro_sector", item["sector"]),
                 "t_plus": 1,
                 "close": round(c_now, 4),
                 "ma20": round(ma20_val, 4),
                 "ma60": round(ma60_val, 4),
                 "ret20_pct": round(r20 * 100.0, 2),
+                "rel_strength_pct": round((r20 - bench_r20) * 100.0, 2),
                 "rsi14": round(rsi_val, 1),
                 "atr14": round(atr_val, 4),
                 "stop_dist": round(stop_dist, 4),
@@ -476,14 +503,21 @@ def evaluate_stock_candidates_at(
 
     candidates.sort(key=lambda x: x["score"], reverse=True)
     selected_count = 0
+    sector_counts: Dict[str, int] = {}
     for c in candidates:
-        if c["entry_pass"] and selected_count < max_slots:
+        msec = str(c["macro_sector"])
+        sec_ok = (max_per_sector <= 0) or (sector_counts.get(msec, 0) < max_per_sector)
+        if c["entry_pass"] and selected_count < max_slots and sec_ok:
             selected_count += 1
+            sector_counts[msec] = sector_counts.get(msec, 0) + 1
             c["selected"] = True
             c["signal"] = f"入选做多 Top{selected_count}"
         else:
             c["selected"] = False
-            c["signal"] = "多头候补" if c["entry_pass"] else "趋势未达标·观望"
+            if c["entry_pass"] and not sec_ok:
+                c["signal"] = f"同板块({msec})达上限·候补"
+            else:
+                c["signal"] = "多头候补" if c["entry_pass"] else "趋势/相对强度未达标"
 
     return candidates, max_slots, regime_note
 
@@ -763,8 +797,9 @@ def run_backtest(
 
         days_elapsed = i - start_idx
         if strategy_key == "etf_core_satellite":
+            held_set = set(holdings.keys())
             if days_elapsed % rebal_days == 0:
-                targets, _, _ = evaluate_etf_targets_at(panel, i, strat_params)
+                targets, _, _ = evaluate_etf_targets_at(panel, i, strat_params, held_symbols=held_set)
                 pending_target_weights = targets
             else:
                 emergency = False
@@ -778,12 +813,16 @@ def run_backtest(
                         emergency = True
                         break
                 if emergency:
-                    targets, _, _ = evaluate_etf_targets_at(panel, i, strat_params)
+                    targets, _, _ = evaluate_etf_targets_at(
+                        panel, i, strat_params, held_symbols=held_set
+                    )
                     pending_target_weights = targets
 
         elif strategy_key == "stock_trend_swing":
             sells_next: List[str] = []
             buys_next: Dict[str, Dict[str, object]] = {}
+            ma20_rebal_mult = float(strat_params.get("ma20_rebal_mult", 0.985))
+            max_per_sector = int(strat_params.get("max_per_sector", 2))
 
             for sym, h in holdings.items():
                 if int(h["buy_idx"]) > i:
@@ -797,7 +836,6 @@ def run_backtest(
 
             if days_elapsed % rebal_days == 0:
                 candidates, max_slots, _ = evaluate_stock_candidates_at(panel, i, strat_params)
-                top_valid = [c for c in candidates if c["selected"]]
                 top_map = {c["symbol"]: c for c in candidates}
 
                 staying = [s for s in holdings.keys() if s not in sells_next]
@@ -807,17 +845,30 @@ def run_backtest(
                 for s in list(staying):
                     c_px = float(panel[s]["close"][i])
                     ma20_v = float(panel[s]["ma20"][i])
-                    if not np.isnan(ma20_v) and c_px < ma20_v:
+                    if not np.isnan(ma20_v) and c_px < ma20_v * ma20_rebal_mult:
                         sells_next.append(s)
                         staying.remove(s)
 
+                sector_counts: Dict[str, int] = {}
+                for s in staying:
+                    msec = str(SYMBOL_META.get(s, {}).get("macro_sector") or SYMBOL_META.get(s, {}).get("sector", ""))
+                    sector_counts[msec] = sector_counts.get(msec, 0) + 1
+
                 open_slots = max(0, max_slots - len(staying))
-                for cand in top_valid:
+                for cand in candidates:
                     if open_slots <= 0:
                         break
-                    if cand["symbol"] not in staying and cand["symbol"] not in sells_next:
-                        buys_next[cand["symbol"]] = cand
-                        open_slots -= 1
+                    if not cand.get("entry_pass"):
+                        continue
+                    s_sym = str(cand["symbol"])
+                    if s_sym in staying or s_sym in sells_next:
+                        continue
+                    msec = str(cand.get("macro_sector") or cand.get("sector", ""))
+                    if max_per_sector > 0 and sector_counts.get(msec, 0) >= max_per_sector:
+                        continue
+                    buys_next[s_sym] = cand
+                    sector_counts[msec] = sector_counts.get(msec, 0) + 1
+                    open_slots -= 1
 
             if sells_next or buys_next:
                 pending_stock_plan = (list(dict.fromkeys(sells_next)), buys_next)
@@ -943,6 +994,7 @@ def generate_live_signals(
     quotes: Dict[str, Dict[str, object]],
     account_equity: float,
     account_drawdown_pct: float = 0.0,
+    held_symbols: Optional[Set[str]] = None,
 ) -> Dict[str, object]:
     cfg = ACCOUNT_CONFIGS[account_id]
     strategy_key = cfg["strategy_key"]
@@ -956,7 +1008,7 @@ def generate_live_signals(
         aligned = prepare_aligned_panel(live_klines, syms, BENCHMARK_SYMBOL)
         idx = len(aligned["dates"]) - 1
         targets, diags, regime_note = evaluate_etf_targets_at(
-            aligned["panel"], idx, strat_params
+            aligned["panel"], idx, strat_params, held_symbols=held_symbols
         )
 
         for item in diags:
@@ -1106,6 +1158,58 @@ def patrol_intraday_stops_and_trailing(
     return actions
 
 
+def check_rebalance_due(
+    account_id: str,
+    broker: PaperBroker,
+    klines_by_symbol: Dict[str, List[Dict[str, object]]],
+    quotes: Dict[str, Dict[str, object]],
+    last_rebalance_date: str = "",
+) -> Tuple[bool, str, int]:
+    """
+    判断指定账户当日是否到达“与回测完全一致”的计划调仓周期或风控应急调仓条件，
+    避免线上每个交易日早/尾盘重复调仓造成过度换手磨损。
+    """
+    cfg = ACCOUNT_CONFIGS[account_id]
+    strategy_key = cfg["strategy_key"]
+    all_params = load_model_params()
+    strat_params = dict(all_params.get(strategy_key, {}))
+    rebal_days = max(2, int(strat_params.get("rebalance_days", 5)))
+    stop_ma20_mult = float(strat_params.get("stop_ma20_mult", 0.972))
+
+    val = broker.get_account_valuation(account_id, quotes, record_snapshot=False)
+    if val["order_count"] == 0 and not val["positions"]:
+        return True, "首次建仓窗口", rebal_days
+
+    # 1. 应急风控破位检查（与 run_backtest 非调仓日应急逻辑一致）
+    live_klines = _inject_live_quotes_into_klines(klines_by_symbol, quotes)
+    bench_dates = [str(b["trade_date"]) for b in live_klines.get(BENCHMARK_SYMBOL, [])]
+    if not last_rebalance_date:
+        return True, "首个自动调仓周期", rebal_days
+
+    elapsed = sum(1 for d in bench_dates if d > last_rebalance_date)
+    if not bench_dates:
+        elapsed = rebal_days
+
+    for pos in val["positions"]:
+        if pos.get("stop_triggered"):
+            return True, f"持仓 {pos['name']} 触及止损线，触发应急调仓", elapsed
+        sym = str(pos["symbol"])
+        if strategy_key == "etf_core_satellite" and sym in ("sh511220", "sh512890"):
+            continue
+        bars = live_klines.get(sym, [])
+        if len(bars) >= 20:
+            closes = np.array([float(b["close"]) for b in bars[-20:]], dtype=float)
+            ma20_val = float(np.mean(closes))
+            cur_px = float(quotes.get(sym, {}).get("price") or closes[-1])
+            mult = stop_ma20_mult if strategy_key == "etf_core_satellite" else 0.968
+            if ma20_val > 0 and cur_px < ma20_val * mult:
+                return True, f"持仓 {pos['name']} 跌破 MA20 防护线，触发应急调仓", elapsed
+
+    if elapsed >= rebal_days:
+        return True, f"已满 {elapsed}/{rebal_days} 交易日轮动周期", elapsed
+    return False, f"距上次调仓仅 {elapsed}/{rebal_days} 交易日，保持持仓减少换手磨损", elapsed
+
+
 def execute_ai_rebalance(
     account_id: str,
     broker: PaperBroker,
@@ -1116,7 +1220,10 @@ def execute_ai_rebalance(
     val = broker.get_account_valuation(account_id, quotes, record_snapshot=False)
     total_eq = float(val["total_equity"])
     cur_dd = float(val.get("current_drawdown_pct") or 0.0)
-    sig_pack = generate_live_signals(account_id, klines_by_symbol, quotes, total_eq, cur_dd)
+    held_set = {str(p["symbol"]) for p in val["positions"]}
+    sig_pack = generate_live_signals(
+        account_id, klines_by_symbol, quotes, total_eq, cur_dd, held_symbols=held_set
+    )
     sig_map = {s["symbol"]: s for s in sig_pack["signals"]}
 
     executed_orders = []

@@ -405,6 +405,7 @@
         <input type="checkbox" id="autoRefreshChk" checked style="accent-color:#38bdf8;" />
         5秒实时刷新
       </label>
+      <span id="cloudAuthPill" class="pill hidden" style="cursor:pointer;border-color:rgba(245,158,11,0.5);color:#fbbf24;" onclick="configureApiToken()" title="点击配置云端 API 操作密钥">🔐 云端密钥</span>
       <button class="btn" onclick="fetchDashboard(true)">🔄 刷新行情</button>
       <button class="btn btn-primary" onclick="triggerRebalance('ALL')">⚡ 双账户一键 AI 调仓</button>
     </div>
@@ -527,6 +528,7 @@
           <div style="display:flex; gap:8px;">
             <button class="btn btn-sm btn-primary" onclick="triggerCalibration()">🧪 立即运行因子 IC 诊断与模型自矫正</button>
             <button class="btn btn-sm" onclick="triggerRebalance('ALL')">⚡ 立即按当前模型巡检调仓</button>
+            <button class="btn btn-sm" onclick="triggerTestNotify()">📣 测试告警推送</button>
           </div>
         </div>
 
@@ -676,6 +678,42 @@
       return "";
     }
 
+    function getApiToken() {
+      return localStorage.getItem("plana_api_token") || "";
+    }
+
+    function configureApiToken() {
+      const cur = getApiToken();
+      const next = prompt("请输入云端部署时设置的 PLAN_A_API_TOKEN（留空清除）：", cur);
+      if (next === null) return;
+      if (next.trim()) {
+        localStorage.setItem("plana_api_token", next.trim());
+        showToast("🔐 已保存云端操作密钥到本机浏览器");
+      } else {
+        localStorage.removeItem("plana_api_token");
+        showToast("已清除本地保存的云端操作密钥");
+      }
+      renderAll();
+    }
+
+    async function apiPost(url, body = null) {
+      const headers = {};
+      if (body !== null) headers["Content-Type"] = "application/json";
+      const token = getApiToken();
+      if (token) headers["X-API-Token"] = token;
+      const res = await fetch(url, {
+        method: "POST",
+        headers,
+        body: body !== null ? JSON.stringify(body) : undefined,
+      });
+      const json = await res.json();
+      if (res.status === 401) {
+        configureApiToken();
+        throw new Error(json.error || "需要有效的云端操作密钥");
+      }
+      return json;
+    }
+
     async function fetchDashboard(manual = false) {
       try {
         const res = await fetch("/api/dashboard");
@@ -706,6 +744,16 @@
       document.getElementById("clockPill").textContent = d.server_time || "";
       document.getElementById("orderAcctSelect").value = state.activeAccount;
 
+      const authPill = document.getElementById("cloudAuthPill");
+      if (authPill) {
+        if (d.cloud?.auth_required) {
+          authPill.classList.remove("hidden");
+          authPill.textContent = getApiToken() ? "🔐 密钥已配置" : "🔐 需填云端密钥";
+        } else {
+          authPill.classList.add("hidden");
+        }
+      }
+
       renderAccountCards();
       renderRegime();
       renderPositions();
@@ -720,9 +768,11 @@
       if (!ap) return;
       const st = ap.autopilot_settings || {};
       const mdl = ap.active_model || {};
+      const cloud = state.data.cloud || {};
+      const notif = cloud.notifier || {};
       const pill = document.getElementById("autopilotPill");
       if (pill) {
-        pill.textContent = `🤖 AI操盘手: ${st.enabled ? '自动盯盘中' : '已暂停'} (${mdl.version || 'v1.0.0'})`;
+        pill.textContent = `🤖 AI操盘手: ${st.enabled ? '自动盯盘中' : '已暂停'} (${mdl.version || 'v2.0.0'})`;
         pill.style.color = st.enabled ? "#34d399" : "#94a3b8";
       }
 
@@ -738,13 +788,13 @@
         </label>
         <label style="cursor:pointer;display:flex;align-items:center;gap:6px;">
           <input type="checkbox" ${st.auto_rebalance ? 'checked' : ''} onchange="toggleAutopilot({auto_rebalance: this.checked})" style="accent-color:#38bdf8;" />
-          09:38早盘 & 14:42尾盘黄金窗自动买卖
+          09:38 & 14:42 按轮动周期自动调仓
         </label>
         <label style="cursor:pointer;display:flex;align-items:center;gap:6px;">
           <input type="checkbox" ${st.auto_calibrate ? 'checked' : ''} onchange="toggleAutopilot({auto_calibrate: this.checked})" style="accent-color:#38bdf8;" />
-          15:05 收盘自动校准模型参数
+          15:05 收盘自动 Walk-Forward 校准
         </label>
-        <span class="muted mono" style="margin-left:auto;font-size:12px;">最近巡检: ${st.last_patrol_time || '待触发'} | 最近校准: ${st.last_calibration_date || '待触发'}</span>
+        <span class="muted mono" style="margin-left:auto;font-size:12px;">最近巡检: ${st.last_patrol_time || '待触发'} | 告警通道: ${notif.configured ? notif.channel.toUpperCase() : '未配置'}</span>
       `;
 
       const ep = mdl.etf_core_satellite || {};
@@ -754,25 +804,26 @@
 
       document.getElementById("modelParamCards").innerHTML = `
         <div class="bt-card">
-          <h4>当前生效模型版本：${mdl.version || 'v1.0.0'}</h4>
+          <h4>当前生效模型版本：${mdl.version || 'v2.0.0'}</h4>
           <div class="bt-kv"><span>更新时间</span><span class="mono">${mdl.updated_at || '--'}</span></div>
           <div class="bt-kv"><span>近期ETF短动量 / 中趋势 IC</span><strong class="mono">${ic ? ic.etf_pool_ic.mom20_ic + ' / ' + ic.etf_pool_ic.mom60_ic : '点击上方按钮诊断'}</strong></div>
           <div class="bt-kv"><span>近期主板短动量 / 低波 IC</span><strong class="mono">${ic ? ic.stock_pool_ic.mom20_ic + ' / ' + ic.stock_pool_ic.lowvol_ic : '点击上方按钮诊断'}</strong></div>
+          <div class="bt-kv"><span>上次计划调仓 (ETF / 主板)</span><span class="mono">${st.last_etf_rebalance_date || '待执行'} / ${st.last_stock_rebalance_date || '待执行'}</span></div>
           <div style="margin-top:8px;font-size:12px;color:var(--text-muted);">${mdl.note || ''}</div>
         </div>
         <div class="bt-card">
-          <h4>账户A · ETF 核心卫星参数</h4>
-          <div class="bt-kv"><span>核心红利底仓权重</span><strong class="mono">${((ep.core_weight || 0.35) * 100).toFixed(0)}%</strong></div>
-          <div class="bt-kv"><span>卫星轮动持仓只数</span><strong class="mono">Top ${ep.top_k || 2}</strong></div>
+          <h4>账户A · ETF 核心卫星参数 (v2.0)</h4>
+          <div class="bt-kv"><span>核心红利底仓 / 卫星只数</span><strong class="mono">${((ep.core_weight || 0.35) * 100).toFixed(0)}% / Top ${ep.top_k || 2}</strong></div>
           <div class="bt-kv"><span>20日短动量 : 60日中趋势</span><strong class="mono">${Math.round((ep.mom_w20 || 0.55)*100)}% : ${Math.round((1-(ep.mom_w20 || 0.55))*100)}%</strong></div>
-          <div class="bt-kv"><span>轮动周期 / 防追高RSI</span><strong class="mono">${ep.rebalance_days || 5}交易日 / RSI<${ep.rsi_max || 83}</strong></div>
+          <div class="bt-kv"><span>双均线确认 / 混合动量过滤</span><strong class="mono">${ep.require_ma60 !== false ? 'MA20+MA60' : '仅MA20'} / ${ep.use_blend_filter !== false ? '开启' : '关闭'}</strong></div>
+          <div class="bt-kv"><span>轮动周期 / 持仓滞回保护</span><strong class="mono">${ep.rebalance_days || 5}交易日 / +${Math.round((ep.hold_hysteresis || 0)*100)}%</strong></div>
         </div>
         <div class="bt-card">
-          <h4>账户B · 主板强势股波段参数</h4>
-          <div class="bt-kv"><span>多头满仓 / 空头防守只数</span><strong class="mono">${sp.bull_max_slots || 4}只 / ${sp.bear_max_slots ?? 1}只</strong></div>
-          <div class="bt-kv"><span>20日短动量 : 60日中趋势</span><strong class="mono">${Math.round((sp.mom_w20 || 0.6)*100)}% : ${Math.round((1-(sp.mom_w20 || 0.6))*100)}%</strong></div>
-          <div class="bt-kv"><span>ATR 移动止损倍数</span><strong class="mono">${sp.stop_atr_mult || 2.2} × ATR14</strong></div>
-          <div class="bt-kv"><span>单笔最大止损风险预算</span><strong class="mono">${((sp.risk_per_trade || 0.016)*100).toFixed(2)}% 总本金</strong></div>
+          <h4>账户B · 主板强势股波段参数 (v2.0)</h4>
+          <div class="bt-kv"><span>多头满仓 / 空头防守 / 同板块上限</span><strong class="mono">${sp.bull_max_slots || 4}只 / ${sp.bear_max_slots ?? 1}只 / ≤${sp.max_per_sector ?? 2}只</strong></div>
+          <div class="bt-kv"><span>20日短动量 : 60日中趋势</span><strong class="mono">${Math.round((sp.mom_w20 || 0.45)*100)}% : ${Math.round((1-(sp.mom_w20 || 0.45))*100)}%</strong></div>
+          <div class="bt-kv"><span>ATR 移动止损 / MA20容错缓冲</span><strong class="mono">${sp.stop_atr_mult || 2.4}×ATR / ${((sp.ma20_rebal_mult || 0.985)*100).toFixed(1)}%</strong></div>
+          <div class="bt-kv"><span>相对沪深300强度 / 单笔风险预算</span><strong class="mono">${sp.require_rs_vs_bench !== false ? '必跑赢大盘' : '关闭'} / ${((sp.risk_per_trade || 0.016)*100).toFixed(2)}%</strong></div>
         </div>
       `;
 
@@ -803,12 +854,7 @@
 
     async function toggleAutopilot(patch) {
       try {
-        const res = await fetch("/api/autopilot/toggle", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(patch),
-        });
-        const json = await res.json();
+        const json = await apiPost("/api/autopilot/toggle", patch);
         if (!json.ok) throw new Error(json.error);
         showToast("🤖 已更新 AI 自动操盘手守护配置");
         await fetchDashboard(false);
@@ -819,14 +865,23 @@
 
     async function triggerCalibration() {
       try {
-        showToast("🧪 正在计算近 60 日因子 Rank IC 并执行双窗口防过拟合参数校准...");
-        const res = await fetch("/api/calibrate", { method: "POST" });
-        const json = await res.json();
+        showToast("🧪 正在计算近 60/120 日因子 Rank IC 并执行严格 Walk-Forward 校准...");
+        const json = await apiPost("/api/calibrate");
         if (!json.ok) throw new Error(json.error);
         showToast("✅ " + json.calibration.summary);
         await fetchDashboard(false);
       } catch (err) {
         showToast("模型校准异常: " + err.message, true);
+      }
+    }
+
+    async function triggerTestNotify() {
+      try {
+        const json = await apiPost("/api/notify/test");
+        if (!json.ok) throw new Error(json.detail || json.error || "未配置推送 Webhook");
+        showToast(`📣 测试消息已发送至 ${String(json.channel || '').toUpperCase()}！`);
+      } catch (err) {
+        showToast("推送未发送: " + err.message, true);
       }
     }
 
@@ -1228,18 +1283,13 @@
       const qty = parseInt(document.getElementById("orderQtyInput").value || "0", 10);
       const stopLoss = parseFloat(document.getElementById("orderStopInput").value || "0");
       try {
-        const res = await fetch("/api/order", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            account_id: state.activeAccount,
-            symbol: code,
-            side: state.orderSide,
-            qty: qty,
-            stop_loss_price: stopLoss,
-          }),
+        const json = await apiPost("/api/order", {
+          account_id: state.activeAccount,
+          symbol: code,
+          side: state.orderSide,
+          qty: qty,
+          stop_loss_price: stopLoss,
         });
-        const json = await res.json();
         if (!json.ok) throw new Error(json.error);
         const od = json.order;
         showToast(`✅ 虚拟成交：${od.side === 'BUY' ? '买入' : '卖出'} ${od.name} ${od.qty}股 @ ¥${od.fill_price}（扣税费 ¥${od.fees.total_fee}）`);
@@ -1252,12 +1302,7 @@
     async function triggerRebalance(target) {
       try {
         showToast("🤖 正在按最新实时行情执行 AI 量化调仓计算...");
-        const res = await fetch("/api/rebalance", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ account_id: target }),
-        });
-        const json = await res.json();
+        const json = await apiPost("/api/rebalance", { account_id: target });
         if (!json.ok) throw new Error(json.error);
         let totalOrders = 0;
         let notes = [];
@@ -1281,12 +1326,10 @@
         return;
       }
       try {
-        const res = await fetch("/api/reset_account", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ account_id: state.activeAccount, auto_rebuild: true }),
+        const json = await apiPost("/api/reset_account", {
+          account_id: state.activeAccount,
+          auto_rebuild: true,
         });
-        const json = await res.json();
         if (!json.ok) throw new Error(json.error);
         showToast(`♻️ 已重置 ${acct.name} 并按最新 AI 信号完成重新建仓！`);
         await fetchDashboard(false);
@@ -1298,8 +1341,7 @@
     async function refreshBacktest() {
       try {
         showToast("⏳ 正在同步全池最新前复权日线并重跑 2019-2026 回测，请稍候...");
-        const res = await fetch("/api/refresh_backtest", { method: "POST" });
-        const json = await res.json();
+        const json = await apiPost("/api/refresh_backtest");
         if (!json.ok) throw new Error(json.error);
         state.data.backtests = json.backtests;
         renderBacktest();

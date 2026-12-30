@@ -13,9 +13,14 @@ import unittest
 from pathlib import Path
 
 from calibrator import QuantCalibrator
-from market_data import get_trading_session_status, is_trading_day
+from market_data import MarketDataService, get_trading_session_status, is_trading_day
+from notifier import CloudNotifier
 from paper_broker import OrderRejectedError, PaperBroker
-from strategies import patrol_intraday_stops_and_trailing, run_backtest
+from strategies import (
+    check_rebalance_due,
+    patrol_intraday_stops_and_trailing,
+    run_backtest,
+)
 from config import BENCHMARK_SYMBOL, ETF_UNIVERSE, STOCK_UNIVERSE
 
 
@@ -194,6 +199,88 @@ class TestPaperBrokerAndBacktest(unittest.TestCase):
         st = get_trading_session_status(open_wed, benchmark_quote={"trade_date": "2026-12-30"})
         self.assertTrue(st["is_open"])
         self.assertTrue(st["is_trading_day"])
+
+    def test_dynamic_sync_windows_2027_plus(self):
+        windows = MarketDataService._build_sync_windows("2019-01-01", "2028-06-30")
+        self.assertGreaterEqual(len(windows), 5)
+        self.assertEqual(windows[-1][1], "2028-06-30")
+        for w_start, w_end in windows:
+            span = (dt.date.fromisoformat(w_end) - dt.date.fromisoformat(w_start)).days
+            self.assertLessEqual(span, 700)
+        # 验证相邻分段存在重叠对齐区间
+        for idx in range(1, len(windows)):
+            self.assertLess(windows[idx][0], windows[idx - 1][1])
+
+    def test_rebalance_cadence_parity_and_emergency(self):
+        q_buy = {
+            "symbol": "sh600036",
+            "code": "600036",
+            "name": "招商银行",
+            "t_plus": 1,
+            "price": 40.0,
+            "prev_close": 40.0,
+            "open": 40.0,
+            "high": 40.2,
+            "low": 39.8,
+            "bid1": 40.0,
+            "ask1": 40.0,
+            "limit_up": 44.0,
+            "limit_down": 36.0,
+            "trade_date": "2026-12-23",
+            "is_suspended": False,
+        }
+        self.broker.place_order("acct_stock_150k", "sh600036", "BUY", 500, q_buy, stop_loss_price=36.0)
+        dates = [f"2026-12-{d:02d}" for d in range(1, 26)]
+        klines = {
+            BENCHMARK_SYMBOL: [{"trade_date": d, "open": 4.0, "high": 4.05, "low": 3.95, "close": 4.0, "volume": 1e6} for d in dates],
+            "sh600036": [{"trade_date": d, "open": 40.0, "high": 40.5, "low": 39.5, "close": 40.0, "volume": 1e6} for d in dates],
+        }
+        quotes_ok = {
+            BENCHMARK_SYMBOL: dict(q_buy, symbol=BENCHMARK_SYMBOL, code="510300", price=4.0, trade_date="2026-12-25"),
+            "sh600036": dict(q_buy, price=40.2, trade_date="2026-12-25"),
+        }
+        # 仅过 2 个交易日 (< rebalance_days=5)，且未触发止损 -> 应跳过调仓
+        due1, _, elapsed1 = check_rebalance_due(
+            "acct_stock_150k", self.broker, klines, quotes_ok, last_rebalance_date="2026-12-23"
+        )
+        self.assertFalse(due1)
+        self.assertEqual(elapsed1, 2)
+
+        # 已满 6 个交易日 (>= 5) -> 应触发计划调仓
+        due2, _, elapsed2 = check_rebalance_due(
+            "acct_stock_150k", self.broker, klines, quotes_ok, last_rebalance_date="2026-12-19"
+        )
+        self.assertTrue(due2)
+        self.assertGreaterEqual(elapsed2, 5)
+
+        # 虽仅过 2 天，但跌破止损线 ¥36.0 -> 必须立即触发应急调仓
+        quotes_stop = dict(quotes_ok, sh600036=dict(q_buy, price=35.5, trade_date="2026-12-25"))
+        due3, reason3, _ = check_rebalance_due(
+            "acct_stock_150k", self.broker, klines, quotes_stop, last_rebalance_date="2026-12-23"
+        )
+        self.assertTrue(due3)
+        self.assertIn("应急", reason3)
+
+    def test_notifier_channel_detection(self):
+        self.assertEqual(CloudNotifier(webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/abc", telegram_token="", telegram_chat_id="").detect_channel(), "feishu")
+        self.assertEqual(CloudNotifier(webhook_url="https://oapi.dingtalk.com/robot/send?access_token=abc", telegram_token="", telegram_chat_id="").detect_channel(), "dingtalk")
+        self.assertEqual(CloudNotifier(webhook_url="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc", telegram_token="", telegram_chat_id="").detect_channel(), "wecom")
+        self.assertEqual(CloudNotifier(webhook_url="", telegram_token="123:abc", telegram_chat_id="999").detect_channel(), "telegram")
+        res = CloudNotifier(webhook_url="", telegram_token="", telegram_chat_id="").send("test", "body")
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["skipped"])
+
+    def test_ic_guided_calibrator_candidates(self):
+        ic_med = {
+            "etf_pool_ic": {"mom20_ic": -0.05, "mom60_ic": 0.22, "lowvol_ic": 0.12},
+            "stock_pool_ic": {"mom20_ic": 0.02, "mom60_ic": 0.10, "lowvol_ic": 0.14},
+        }
+        etf_cands = QuantCalibrator._build_etf_candidates(ic_med)
+        stk_cands = QuantCalibrator._build_stock_candidates(ic_med)
+        # 中期趋势+低波占优时，应包含更低 mom_w20 和高红利底仓候选
+        self.assertTrue(any(c["mom_w20"] <= 0.45 for c in etf_cands))
+        self.assertTrue(any(c["core_weight"] >= 0.40 for c in etf_cands))
+        self.assertTrue(any(c.get("rsi_max", 78.0) <= 76.0 for c in stk_cands))
 
 
 if __name__ == "__main__":

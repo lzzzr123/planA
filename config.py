@@ -14,6 +14,16 @@ DB_PATH = DATA_DIR / "plana_quant.db"
 SERVER_HOST = os.environ.get("PLAN_A_HOST", "127.0.0.1")
 SERVER_PORT = int(os.environ.get("PORT", "8868"))
 
+# 云端安全鉴权与定时触发密钥（留空时保持本地免密模式；上公网强烈建议设置）
+API_TOKEN = os.environ.get("PLAN_A_API_TOKEN", "").strip()
+CRON_SECRET = os.environ.get("PLAN_A_CRON_SECRET", "").strip() or API_TOKEN
+
+# 实时告警推送配置（支持飞书/钉钉/企业微信/Telegram/通用Webhook）
+WEBHOOK_URL = os.environ.get("PLAN_A_WEBHOOK_URL", "").strip()
+WEBHOOK_TYPE = os.environ.get("PLAN_A_WEBHOOK_TYPE", "auto").strip().lower()
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
 # 业绩比较基准：沪深300ETF（前复权含分红收益，对比最公允）
 BENCHMARK_SYMBOL = "sh510300"
 BENCHMARK_NAME = "沪深300基准"
@@ -98,35 +108,35 @@ ETF_UNIVERSE = [
 
 # ==============================================================================
 # 账户 B 标的池：沪深主板高流动性代表个股（0开户门槛：不含300创业板与688科创板）
-# 覆盖六大核心轮动板块，共 20 只主板流动性龙头
+# 覆盖六大核心轮动板块，共 20 只主板流动性龙头（附 macro_sector 供行业集中度风控使用）
 # ==============================================================================
 STOCK_UNIVERSE = [
     # 1. 科技算力与电子制造
-    {"symbol": "sh601138", "code": "601138", "name": "工业富联", "sector": "AI算力硬件", "t_plus": 1, "limit_pct": 0.10},
-    {"symbol": "sz000977", "code": "000977", "name": "浪潮信息", "sector": "AI服务器", "t_plus": 1, "limit_pct": 0.10},
-    {"symbol": "sz002475", "code": "002475", "name": "立讯精密", "sector": "消费电子", "t_plus": 1, "limit_pct": 0.10},
-    {"symbol": "sz002371", "code": "002371", "name": "北方华创", "sector": "半导体设备", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sh601138", "code": "601138", "name": "工业富联", "sector": "AI算力硬件", "macro_sector": "科技制造", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sz000977", "code": "000977", "name": "浪潮信息", "sector": "AI服务器", "macro_sector": "科技制造", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sz002475", "code": "002475", "name": "立讯精密", "sector": "消费电子", "macro_sector": "科技制造", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sz002371", "code": "002371", "name": "北方华创", "sector": "半导体设备", "macro_sector": "科技制造", "t_plus": 1, "limit_pct": 0.10},
     # 2. 电力电网与高端装备
-    {"symbol": "sh600406", "code": "600406", "name": "国电南瑞", "sector": "特高压电网", "t_plus": 1, "limit_pct": 0.10},
-    {"symbol": "sz002028", "code": "002028", "name": "思源电气", "sector": "电力设备", "t_plus": 1, "limit_pct": 0.10},
-    {"symbol": "sh601766", "code": "601766", "name": "中国中车", "sector": "轨交装备", "t_plus": 1, "limit_pct": 0.10},
-    {"symbol": "sh600031", "code": "600031", "name": "三一重工", "sector": "工程机械", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sh600406", "code": "600406", "name": "国电南瑞", "sector": "特高压电网", "macro_sector": "电力装备", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sz002028", "code": "002028", "name": "思源电气", "sector": "电力设备", "macro_sector": "电力装备", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sh601766", "code": "601766", "name": "中国中车", "sector": "轨交装备", "macro_sector": "电力装备", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sh600031", "code": "600031", "name": "三一重工", "sector": "工程机械", "macro_sector": "电力装备", "t_plus": 1, "limit_pct": 0.10},
     # 3. 新能源与智能汽车
-    {"symbol": "sz002594", "code": "002594", "name": "比亚迪", "sector": "智能电车", "t_plus": 1, "limit_pct": 0.10},
-    {"symbol": "sh601689", "code": "601689", "name": "拓普集团", "sector": "汽零机器人", "t_plus": 1, "limit_pct": 0.10},
-    {"symbol": "sh601012", "code": "601012", "name": "隆基绿能", "sector": "光伏能源", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sz002594", "code": "002594", "name": "比亚迪", "sector": "智能电车", "macro_sector": "新能源车", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sh601689", "code": "601689", "name": "拓普集团", "sector": "汽零机器人", "macro_sector": "新能源车", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sh601012", "code": "601012", "name": "隆基绿能", "sector": "光伏能源", "macro_sector": "新能源车", "t_plus": 1, "limit_pct": 0.10},
     # 4. 有色资源与能源高股息
-    {"symbol": "sh601899", "code": "601899", "name": "紫金矿业", "sector": "黄金铜矿", "t_plus": 1, "limit_pct": 0.10},
-    {"symbol": "sh601088", "code": "601088", "name": "中国神华", "sector": "煤炭高股息", "t_plus": 1, "limit_pct": 0.10},
-    {"symbol": "sh600900", "code": "600900", "name": "长江电力", "sector": "水电长牛", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sh601899", "code": "601899", "name": "紫金矿业", "sector": "黄金铜矿", "macro_sector": "资源能源", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sh601088", "code": "601088", "name": "中国神华", "sector": "煤炭高股息", "macro_sector": "资源能源", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sh600900", "code": "600900", "name": "长江电力", "sector": "水电长牛", "macro_sector": "资源能源", "t_plus": 1, "limit_pct": 0.10},
     # 5. 消费家电与医药龙头
-    {"symbol": "sz000333", "code": "000333", "name": "美的集团", "sector": "家电出海", "t_plus": 1, "limit_pct": 0.10},
-    {"symbol": "sh600276", "code": "600276", "name": "恒瑞医药", "sector": "创新医药", "t_plus": 1, "limit_pct": 0.10},
-    {"symbol": "sh600887", "code": "600887", "name": "伊利股份", "sector": "必选消费", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sz000333", "code": "000333", "name": "美的集团", "sector": "家电出海", "macro_sector": "消费医药", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sh600276", "code": "600276", "name": "恒瑞医药", "sector": "创新医药", "macro_sector": "消费医药", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sh600887", "code": "600887", "name": "伊利股份", "sector": "必选消费", "macro_sector": "消费医药", "t_plus": 1, "limit_pct": 0.10},
     # 6. 金融与周期航运（注意：剔除单手门槛>15万的高价股如茅台，确保15万账户能均衡分仓）
-    {"symbol": "sh600036", "code": "600036", "name": "招商银行", "sector": "零售银行", "t_plus": 1, "limit_pct": 0.10},
-    {"symbol": "sh601318", "code": "601318", "name": "中国平安", "sector": "保险核心", "t_plus": 1, "limit_pct": 0.10},
-    {"symbol": "sh601919", "code": "601919", "name": "中远海控", "sector": "全球航运", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sh600036", "code": "600036", "name": "招商银行", "sector": "零售银行", "macro_sector": "金融航运", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sh601318", "code": "601318", "name": "中国平安", "sector": "保险核心", "macro_sector": "金融航运", "t_plus": 1, "limit_pct": 0.10},
+    {"symbol": "sh601919", "code": "601919", "name": "中远海控", "sector": "全球航运", "macro_sector": "金融航运", "t_plus": 1, "limit_pct": 0.10},
 ]
 
 SYMBOL_META = {item["symbol"]: item for item in (ETF_UNIVERSE + STOCK_UNIVERSE)}
